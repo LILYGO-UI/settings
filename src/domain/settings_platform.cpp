@@ -1,5 +1,7 @@
 #include "domain/settings_platform.hpp"
 
+#include "domain/platform_hardware.hpp"
+
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -549,6 +551,23 @@ int settings_battery_read(const char *power_supply_root, settings_battery_t *bat
     snprintf(battery->status, sizeof(battery->status), "Unknown");
     snprintf(battery->health, sizeof(battery->health), "Unknown");
     snprintf(battery->technology, sizeof(battery->technology), "Unknown");
+
+    // Use the AppKit facade for the common battery state so the summary page
+    // follows the same selection and unknown-value rules as the launcher on
+    // CM0 and K230. The detailed settings page still reads optional gauge
+    // attributes below because calibration and diagnostics need them.
+#if LILYGO_SETTINGS_HAS_HARDWARE
+    lilygo::ui::HardwarePaths hardware_paths;
+    hardware_paths.power_supply_root = power_supply_root;
+    lilygo::ui::Hardware hardware(hardware_paths);
+    lilygo::ui::BatteryState common_state;
+    if (hardware.read_battery(&common_state) == lilygo::ui::HardwareError::ok && common_state.present) {
+        battery->capacity_percent = common_state.capacity_percent;
+        battery->has_capacity     = common_state.capacity_percent >= 0;
+        snprintf(battery->status, sizeof(battery->status), "%s",
+                 common_state.charging ? "Charging" : "Discharging");
+    }
+#endif
     DIR *directory = opendir(power_supply_root);
     if (!directory) return SETTINGS_BACKEND_NOT_FOUND;
     char selected[SETTINGS_NAME_MAX] = "";

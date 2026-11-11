@@ -6,7 +6,9 @@ project(${LILYGO_UI_CMAKE_PROJECT_NAME} LANGUAGES C CXX)
 include(GNUInstallDirs)
 include(CTest)
 # Match the 50 Hz panel in LVGL, the statically linked SDK, and this application.
-add_compile_definitions(LV_DEF_REFR_PERIOD=20)
+if(NOT LILYGO_UI_PLATFORM STREQUAL "k230")
+    add_compile_definitions(LV_DEF_REFR_PERIOD=20)
+endif()
 find_package(LilyGoUI CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -33,6 +35,9 @@ target_compile_options(lilygo_ui_settings_core PRIVATE
     -Wall -Wextra -Wpedantic)
 target_compile_features(lilygo_ui_settings_core PUBLIC cxx_std_17)
 target_link_libraries(lilygo_ui_settings_core PUBLIC Threads::Threads)
+if(TARGET LilyGoUI::Hardware)
+    target_link_libraries(lilygo_ui_settings_core PUBLIC LilyGoUI::Hardware)
+endif()
 
 add_library(lilygo_ui_settings_app STATIC
     src/app.cpp
@@ -336,7 +341,7 @@ set(CPACK_COMPONENTS_ALL app)
 set(CPACK_DEBIAN_APP_PACKAGE_NAME "${LILYGO_UI_PACKAGE_NAME}")
 set(CPACK_DEBIAN_APP_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_APP_PACKAGE_DEPENDS
-    "bluez, libc6, libstdc++6, libdrm2, libfreetype6, libsystemd0, sudo (>= 1.9.10), lilygo-ui-appkit-dev (>= ${LILYGO_UI_MIN_APPKIT_VERSION})")
+    "bluez, libc6, libstdc++6, libdrm2, libfreetype6, libasound2t64 | libasound2, libsystemd0, sudo (>= 1.9.10), lilygo-ui-appkit-dev (>= ${LILYGO_UI_MIN_APPKIT_VERSION})")
 if(LILYGO_UI_GRAPHICS_DEBIAN_DEPENDS)
     string(APPEND CPACK_DEBIAN_APP_PACKAGE_DEPENDS
         ", ${LILYGO_UI_GRAPHICS_DEBIAN_DEPENDS}")
@@ -353,9 +358,18 @@ set(CPACK_DEBIAN_APP_PACKAGE_PROVIDES
 set(CPACK_DEBIAN_APP_PACKAGE_CONFLICTS "lilygo-cm0-settings")
 set(CPACK_DEBIAN_APP_PACKAGE_REPLACES "lilygo-cm0-settings")
 
-set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
-if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE
-        "${LILYGO_UI_PACKAGE_ARCHITECTURE}")
+if(LILYGO_UI_DEBIAN_ARCHITECTURE)
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${LILYGO_UI_DEBIAN_ARCHITECTURE}")
+elseif(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE arm64)
+endif()
+if("DEB" IN_LIST CPACK_GENERATOR AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT COMMAND lilygo_ui_enable_debian_dependencies)
+        message(FATAL_ERROR
+            "Debian packaging requires an AppKit SDK with automatic runtime dependency analysis. "
+            "Update the pinned AppKit or select a compatible SDK with "
+            "-DLilyGoUI_DIR=/path/to/cm0-appkit.")
+    endif()
+    lilygo_ui_enable_debian_dependencies()
 endif()
 include(CPack)
