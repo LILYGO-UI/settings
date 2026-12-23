@@ -684,6 +684,31 @@ void assert_wifi_manage_layout(lv_obj_t *root)
     }
 }
 
+void assert_bluetooth_sheet(lv_obj_t *root, bool confirming)
+{
+    auto *page    = find_named(root, "settings_bluetooth");
+    auto *overlay = find_named(page, "settings_bluetooth_manage_overlay");
+    assert(overlay && lv_obj_is_visible(overlay));
+    lv_area_t bounds, area;
+    lv_obj_get_coords(page, &bounds);
+    lv_obj_get_coords(overlay, &area);
+    assert(area.x1 == bounds.x1 && area.x2 == bounds.x2 && area.y1 == bounds.y1 && area.y2 == bounds.y2);
+    assert(find_label(overlay, "Keyboard", true));
+    assert(find_label(overlay, "AA:BB:CC:DD:EE:01", true));
+    assert(find_label(overlay, confirming ? "Forget Device" : "Forget This Device", true));
+    assert(find_label(overlay, confirming ? "Cancel" : "Done", true));
+    assert(lv_obj_is_visible(find_named(overlay, "settings_bluetooth_connection")) != confirming);
+    for (const char *name : {"settings_bluetooth_connection", "settings_bluetooth_forget",
+                             "settings_bluetooth_forget_confirm", "settings_bluetooth_manage_cancel"}) {
+        auto *button = find_named(overlay, name);
+        assert(button);
+        if (lv_obj_has_flag(button, LV_OBJ_FLAG_HIDDEN)) continue;
+        assert(lv_obj_is_visible(button) && lv_obj_get_height(button) >= 44);
+        lv_obj_get_coords(button, &area);
+        assert(area.x1 >= bounds.x1 && area.x2 <= bounds.x2 && area.y1 >= bounds.y1 && area.y2 <= bounds.y2);
+    }
+}
+
 void resize_wifi_details(lv_display_t *display, lv_obj_t *root)
 {
     click_named(root, "settings_wifi_tab_dns");
@@ -799,16 +824,50 @@ void run_scenario(const std::string &scenario, lv_display_t *display, lv_obj_t *
         assert(wait_for_command(fixture, "--ask --wait 15 device wifi connect Workshop"));
         assert(lv_obj_has_flag(overlay, LV_OBJ_FLAG_HIDDEN));
         assert(fixture.command_log().find("test-password") == std::string::npos);
-    } else if (scenario == "bluetooth" || scenario == "bluetooth-connect") {
+    } else if (scenario.rfind("bluetooth", 0) == 0) {
         assert(wait_for_label(root, "CM0 Lab"));
         click_named(root, settings_navigation_row("settings_home_bluetooth_row", "settings_landscape_bluetooth_row"));
         assert_current_page(root, "settings_bluetooth");
+        auto *group = find_named(root, "settings_bluetooth_device_group");
+        assert(group && wait_for_label_in(group, "Keyboard"));
         if (scenario == "bluetooth-connect") {
-            auto *group = find_named(root, "settings_bluetooth_device_group");
-            assert(group && wait_for_label_in(group, "Keyboard"));
             click_label_in(group, "Keyboard");
             assert(wait_for_command(fixture, "connect AA:BB:CC:DD:EE:01"));
+            return;
         }
+        assert(wait_for_label_in(group, "Connected"));
+        auto *info = find_named(group, "settings_bluetooth_info");
+        assert(info && lv_obj_get_width(info) >= 44 && lv_obj_get_height(info) >= 44);
+        if (scenario == "bluetooth") return;
+        click_named(group, "settings_bluetooth_info");
+        assert_bluetooth_sheet(root, false);
+        auto *overlay = find_named(root, "settings_bluetooth_manage_overlay");
+        assert(find_label(overlay, "Disconnect", true));
+        assert(fixture.command_log().find("trust ") == std::string::npos);
+        if (scenario == "bluetooth-manage") return;
+        click_named(overlay, "settings_bluetooth_forget");
+        assert_bluetooth_sheet(root, true);
+        assert(fixture.command_log().find("remove ") == std::string::npos);
+        if (scenario == "bluetooth-confirm") return;
+        click_named(overlay, "settings_bluetooth_manage_cancel");
+        assert(lv_obj_has_flag(overlay, LV_OBJ_FLAG_HIDDEN));
+        assert(fixture.command_log().find("remove ") == std::string::npos);
+        click_label_in(group, "Keyboard");
+        click_named(overlay, "settings_bluetooth_connection");
+        assert(wait_for_command(fixture, "disconnect AA:BB:CC:DD:EE:01"));
+        assert(wait_for_label_in(overlay, "Connect"));
+        assert(wait_for_label_in(overlay, "Not Connected"));
+        assert(find_label(group, "Keyboard", true));
+        click_named(overlay, "settings_bluetooth_forget");
+        for (const auto width : {1232, 320, 568}) {
+            display_width  = width;
+            display_height = width == 568 ? 1232 : 568;
+            lv_display_set_resolution(display, display_width, display_height);
+            lv_obj_update_layout(root);
+            assert_bluetooth_sheet(root, true);
+        }
+        click_named(overlay, "settings_bluetooth_forget_confirm");
+        assert(wait_for_command(fixture, "remove AA:BB:CC:DD:EE:01"));
     } else if (scenario.rfind("cellular", 0) == 0) {
         const auto *navigation = settings_navigation_row("settings_home_cellular_row", "settings_landscape_cellular_row");
         click_named(root, navigation);
@@ -909,10 +968,36 @@ void run_scenario(const std::string &scenario, lv_display_t *display, lv_obj_t *
             lv_group_delete(group);
             lv_obj_scroll_to_y(page, 0, LV_ANIM_OFF);
         }
-    } else if (scenario == "ethernet" || scenario == "ethernet-config") {
+    } else if (scenario == "ethernet" || scenario == "ethernet-config" || scenario == "ethernet-scroll-refresh") {
         click_named(root, settings_navigation_row("settings_home_ethernet_row", "settings_landscape_ethernet_row"));
         assert_current_page(root, "settings_ethernet");
-        if (scenario == "ethernet-config") {
+        if (scenario == "ethernet-scroll-refresh") {
+            auto *page = find_named(root, "settings_ethernet");
+            auto *apply = find_named(root, "settings_ethernet_config_apply");
+            assert(page && apply);
+            assert(wait_for_control_enabled(apply));
+            lv_obj_update_layout(root);
+            lv_obj_scroll_to_y(page, lv_obj_get_scroll_y(page) + lv_obj_get_scroll_bottom(page), LV_ANIM_OFF);
+            const auto scroll_before = lv_obj_get_scroll_y(page);
+            assert(scroll_before > 0);
+            fixture.write("ethernet-details",
+                          "GENERAL.CONNECTION:Wired connection 1\n"
+                          "IP4.ADDRESS[1]:192.168.8.159/24\n"
+                          "IP4.GATEWAY:192.168.8.254\n"
+                          "IP4.DNS[1]:1.1.1.1\n");
+            // Cross the five-second background refresh interval and apply a
+            // changed runtime address without disturbing the user's scroll or
+            // disabling the Save button during the background read.
+            for (int tick = 0; tick < 320; ++tick) {
+                lv_tick_inc(20);
+                lv_timer_handler();
+                assert(!lv_obj_has_state(apply, LV_STATE_DISABLED));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            assert(lv_obj_get_scroll_y(page) == scroll_before);
+            assert(find_label(page, "192.168.8.254"));
+            assert(find_label(page, "1.1.1.1"));
+        } else if (scenario == "ethernet-config") {
             lv_group_t *input_group = lv_group_create();
             assert(input_group);
             for (const char *name :
@@ -1014,6 +1099,14 @@ void run_scenario(const std::string &scenario, lv_display_t *display, lv_obj_t *
         assert(row_area.y1 >= CM0_STATUS_BAR_HEIGHT && row_area.y2 < display_height - 38);
         click_named(root, navigation);
         assert_current_page(root, "settings_keyboard");
+        auto *pinyin = find_named(root, "settings_keyboard_pinyin_switch");
+        assert(pinyin && !lv_obj_has_state(pinyin, LV_STATE_DISABLED));
+        lv_obj_add_state(pinyin, LV_STATE_CHECKED);
+        lv_obj_send_event(pinyin, LV_EVENT_VALUE_CHANGED, nullptr);
+        assert(lv_obj_has_state(pinyin, LV_STATE_CHECKED));
+        std::ifstream preference(fixture.path("config/lilygo-ui/input-method"));
+        std::string method;
+        assert(std::getline(preference, method) && method == "pinyin");
     } else if (scenario == "general") {
         click_named(root, settings_navigation_row("settings_home_general_row", "settings_landscape_general_row"));
         assert_current_page(root, "settings_general");
@@ -1215,8 +1308,19 @@ void assert_scenario(const std::string &scenario, lv_obj_t *root)
         assert(wait_for_label(root, "Studio Speaker"));
         lv_obj_t *group = find_named(root, "settings_bluetooth_device_group");
         assert(group && lv_obj_get_height(group) >= 166);
+        auto *other_devices_header = find_named(root, "settings_bluetooth_other_devices_header");
+        auto *search_status       = find_named(root, "settings_bluetooth_status");
+        assert(other_devices_header && search_status);
+        assert(lv_obj_get_parent(search_status) == other_devices_header);
     } else if (scenario == "bluetooth-connect") {
         assert(find_label(root, "Keyboard", true));
+    } else if (scenario == "bluetooth-manage" || scenario == "bluetooth-confirm") {
+        assert_bluetooth_sheet(root, scenario == "bluetooth-confirm");
+    } else if (scenario == "bluetooth-forget") {
+        auto *group = find_named(root, "settings_bluetooth_device_group");
+        assert(!find_label(group, "Keyboard"));
+        assert(find_label(group, "Studio Speaker", true));
+        assert(!lv_obj_is_visible(find_named(root, "settings_bluetooth_manage_overlay")));
     } else if (scenario.rfind("cellular", 0) == 0) {
         assert_current_page(root, "settings_cellular");
         auto *page = find_named(root, "settings_cellular");
@@ -1255,7 +1359,7 @@ void assert_scenario(const std::string &scenario, lv_obj_t *root)
                                   "Collection may be stopped; not carrier billing."));
         }
         assert_cellular_layout(root);
-    } else if (scenario == "ethernet" || scenario == "ethernet-config") {
+    } else if (scenario == "ethernet" || scenario == "ethernet-config" || scenario == "ethernet-scroll-refresh") {
         assert(find_label(root, "1000 Mbps"));
         lv_obj_t *gateway_row = find_named(root, "settings_ethernet_gateway_row");
         assert(gateway_row && find_label(gateway_row, "Gateway"));
@@ -1374,7 +1478,7 @@ void assert_landscape_content_reachable(const std::string &scenario, lv_obj_t *r
         page_name = "settings_home";
     else if (scenario == "wifi" || scenario.rfind("wifi-details-", 0) == 0)
         page_name = "settings_wifi";
-    else if (scenario == "bluetooth")
+    else if (scenario.rfind("bluetooth", 0) == 0)
         page_name = "settings_bluetooth";
     else if (scenario == "ethernet")
         page_name = "settings_ethernet";
@@ -1405,7 +1509,7 @@ void assert_landscape_content_reachable(const std::string &scenario, lv_obj_t *r
         assert_row_reachable(root, "settings_wifi", "Workshop");
     else if (scenario == "bluetooth")
         assert_row_reachable(root, "settings_bluetooth", "Studio Speaker");
-    else if (scenario == "ethernet" || scenario == "ethernet-config") {
+    else if (scenario == "ethernet" || scenario == "ethernet-config" || scenario == "ethernet-scroll-refresh") {
         assert_row_reachable(root, "settings_ethernet", "MTU");
         lv_area_t details_area;
         lv_obj_get_coords(find_named(root, "settings_ethernet_ipv4_row"), &details_area);
@@ -1459,6 +1563,8 @@ int main(int argc, char **argv)
 
     const std::string scenario = argv[1];
     SettingsFixture fixture;
+    if (scenario.rfind("bluetooth", 0) == 0 && scenario != "bluetooth-connect")
+        fixture.write("bluetoothctl.connected", "yes\n");
     if (scenario == "battery-unsupported")
         std::filesystem::remove(fixture.path("power/BAT0/calibration_capacity"));
     if (scenario == "cellular-unavailable") fixture.write("cellular-unavailable", "");

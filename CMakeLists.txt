@@ -140,6 +140,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # policy under /usr/etc/sudoers.d where sudo ignores it.
     install(TARGETS lilygo_ui_settings_power RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR} COMPONENT app)
     install(TARGETS lilygo_ui_settings_bluetooth RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR} COMPONENT app)
+    install(PROGRAMS data/bluetooth-pair.sh DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}
+        RENAME ${LILYGO_UI_PACKAGE_NAME}-bluetooth-pair COMPONENT app)
     set(LILYGO_UI_SUDOERS_DIR "/etc/sudoers.d")
     configure_file(data/conffiles.in ${CMAKE_CURRENT_BINARY_DIR}/conffiles @ONLY)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/${LILYGO_UI_PACKAGE_NAME}-power.sudoers
@@ -154,6 +156,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         DESTINATION ${LILYGO_UI_SUDOERS_DIR}
         PERMISSIONS OWNER_READ GROUP_READ
         COMPONENT app)
+    install(FILES data/bluetooth.sudoers DESTINATION ${LILYGO_UI_SUDOERS_DIR}
+        RENAME ${LILYGO_UI_PACKAGE_NAME}-bluetooth PERMISSIONS OWNER_READ GROUP_READ COMPONENT app)
 endif()
 lilygo_ui_install_font_licenses(
     "${CMAKE_INSTALL_DATAROOTDIR}/doc/${LILYGO_UI_PACKAGE_NAME}"
@@ -162,6 +166,8 @@ lilygo_ui_install_font_licenses(
 if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     find_program(VISUDO_EXECUTABLE NAMES visudo HINTS /usr/sbin /sbin)
     if(VISUDO_EXECUTABLE)
+        add_test(NAME settings-bluetooth-policy-syntax COMMAND ${CMAKE_COMMAND} -E env ${VISUDO_EXECUTABLE}
+            -cf ${CMAKE_CURRENT_SOURCE_DIR}/data/bluetooth.sudoers)
         add_test(NAME settings-power-policy-syntax COMMAND ${CMAKE_COMMAND} -E env ${VISUDO_EXECUTABLE}
             -cf ${CMAKE_CURRENT_BINARY_DIR}/${LILYGO_UI_PACKAGE_NAME}-power.sudoers)
         add_test(NAME settings-ssh-policy-syntax COMMAND ${CMAKE_COMMAND} -E env ${VISUDO_EXECUTABLE}
@@ -232,7 +238,8 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     foreach(page IN ITEMS
             home wifi wifi-password wifi-connect wifi-secured-connect wifi-keyboard-connect
             wifi-details-tcpip wifi-details-dns wifi-details-hardware wifi-known-connect wifi-forget wifi-details-resize
-            bluetooth bluetooth-connect ethernet cellular battery general about keyboard sharing)
+            bluetooth bluetooth-connect bluetooth-manage bluetooth-confirm bluetooth-forget
+            ethernet ethernet-scroll-refresh cellular battery general about keyboard sharing)
         add_test(NAME settings-render-${page} COMMAND settings-render-ui
             ${page} ${CMAKE_CURRENT_BINARY_DIR}/settings-${page}.ppm)
     endforeach()
@@ -270,13 +277,15 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         ${CMAKE_CURRENT_BINARY_DIR}/settings-compact-wifi-password.ppm 320 568)
     add_test(NAME settings-render-compact-wifi-details-tcpip COMMAND settings-render-ui
         wifi-details-tcpip ${CMAKE_CURRENT_BINARY_DIR}/settings-compact-wifi-details-tcpip.ppm 320 568)
-    foreach(page IN ITEMS wifi-details-dns wifi-details-hardware wifi-known-connect wifi-forget)
+    foreach(page IN ITEMS wifi-details-dns wifi-details-hardware wifi-known-connect wifi-forget
+            bluetooth bluetooth-manage bluetooth-confirm)
         add_test(NAME settings-render-compact-${page} COMMAND settings-render-ui
             ${page} ${CMAKE_CURRENT_BINARY_DIR}/settings-compact-${page}.ppm 320 568)
     endforeach()
     add_test(NAME settings-render-compact-keyboard COMMAND settings-render-ui
         keyboard ${CMAKE_CURRENT_BINARY_DIR}/settings-compact-keyboard.ppm 320 568)
-    foreach(page IN ITEMS home wifi wifi-details-tcpip wifi-details-dns wifi-details-hardware bluetooth ethernet cellular battery general about keyboard sharing)
+    foreach(page IN ITEMS home wifi wifi-details-tcpip wifi-details-dns wifi-details-hardware
+            bluetooth bluetooth-manage bluetooth-confirm ethernet cellular battery general about keyboard sharing)
         add_test(NAME settings-render-landscape-${page} COMMAND settings-render-ui
             ${page} ${CMAKE_CURRENT_BINARY_DIR}/settings-landscape-${page}.ppm
             1232 568)
@@ -341,12 +350,13 @@ set(CPACK_COMPONENTS_ALL app)
 set(CPACK_DEBIAN_APP_PACKAGE_NAME "${LILYGO_UI_PACKAGE_NAME}")
 set(CPACK_DEBIAN_APP_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_APP_PACKAGE_DEPENDS
-    "bluez, libc6, libstdc++6, libdrm2, libfreetype6, libasound2t64 | libasound2, libsystemd0, sudo (>= 1.9.10), lilygo-ui-appkit-dev (>= ${LILYGO_UI_MIN_APPKIT_VERSION})")
+    "bluez, rfkill, libc6, libstdc++6, libdrm2, libfreetype6, libasound2t64 | libasound2, libsystemd0, sudo (>= 1.9.10), lilygo-ui-appkit-dev (>= ${LILYGO_UI_MIN_APPKIT_VERSION})")
 if(LILYGO_UI_GRAPHICS_DEBIAN_DEPENDS)
     string(APPEND CPACK_DEBIAN_APP_PACKAGE_DEPENDS
         ", ${LILYGO_UI_GRAPHICS_DEBIAN_DEPENDS}")
 endif()
 set(CPACK_DEBIAN_APP_PACKAGE_SECTION "utils")
+set(CPACK_DEBIAN_APP_PACKAGE_SUGGESTS "lilygo-ui-pinyin")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(CPACK_DEBIAN_APP_PACKAGE_CONTROL_EXTRA ${CMAKE_CURRENT_BINARY_DIR}/conffiles)
 endif()
@@ -371,5 +381,11 @@ if("DEB" IN_LIST CPACK_GENERATOR AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "-DLilyGoUI_DIR=/path/to/cm0-appkit.")
     endif()
     lilygo_ui_enable_debian_dependencies()
+    # The original CM0 BSP has dpkg/status but no library ownership or ABI files.
+    if(CMAKE_CROSSCOMPILING AND CM0_BSP_VERSION STREQUAL "0.1.0" AND
+       CPACK_LILYGO_ARCHITECTURE STREQUAL "arm64")
+        set(CPACK_SETTINGS_CM0_DEB_CACHE "${CM0_BSP_CACHE_DIR}/${CM0_BSP_VERSION}/settings-debs")
+        list(PREPEND CPACK_PRE_BUILD_SCRIPTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Cm0PackageSysroot.cmake")
+    endif()
 endif()
 include(CPack)

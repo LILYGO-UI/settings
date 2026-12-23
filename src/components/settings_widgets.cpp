@@ -169,6 +169,32 @@ lv_obj_t *create_group(lv_obj_t *parent, const char *name)
     return group;
 }
 
+lv_obj_t *create_text_button(lv_obj_t *parent, const char *name, const char *text, theme::SemanticColor color)
+{
+    auto *button = lv_button_create(parent);
+    lv_obj_remove_style_all(button);
+    set_name(button, name);
+    lv_obj_set_size(button, LV_PCT(100), 52);
+    set_background(button, theme::container_background);
+    set_background(button, theme::pressed_background, LV_STATE_PRESSED);
+    set_background(button, theme::pressed_background, LV_STATE_FOCUS_KEY);
+    lv_obj_set_style_opa(button, LV_OPA_50, LV_STATE_DISABLED);
+    lv_obj_set_style_radius(button, 10, 0);
+    auto *label = create_label(button, text, 18, color);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_center(label);
+    return button;
+}
+
+lv_obj_t *create_info_button(lv_obj_t *row, const char *name)
+{
+    auto *info = create_text_button(row, name, "\xEF\x81\x9A");  // Font Awesome info-circle.
+    lv_obj_set_size(info, 44, 44);
+    lv_obj_set_style_radius(info, 22, 0);
+    lv_obj_remove_flag(info, LV_OBJ_FLAG_EVENT_BUBBLE);
+    return info;
+}
+
 lv_obj_t *create_section_label(lv_obj_t *parent, const char *text, const char *name)
 {
     lv_obj_t *label = create_label(parent, text, 16, theme::section_label, name);

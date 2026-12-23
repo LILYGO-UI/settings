@@ -5,8 +5,8 @@ package = "lilygo-ui-settings"
 version = "0.1.2"
 app_id = "cc.lilygo.ui.Settings"
 title = "Settings"
-summary = "Configure networking, SSH sharing, serial console, keyboard vibration, power, and device settings."
-description = "The system Settings application for LILYGO UI devices, providing Wi-Fi, Bluetooth, Ethernet, cellular radio and SIM information with available modem data statistics, battery capacity calibration and charging limits, keyboard vibration, SSH remote login, serial console, and device information controls."
+summary = "Configure networking, SSH sharing, serial console, keyboard vibration and Pinyin input, power, and device settings."
+description = "The system Settings application for LILYGO UI devices, providing Wi-Fi, Bluetooth, Ethernet, cellular radio and SIM information with available modem data statistics, battery capacity calibration and charging limits, keyboard vibration and the preferred text input method, SSH remote login, serial console, and device information controls."
 license = "LicenseRef-proprietary"
 source_repo = "https://github.com/LILYGO-UI/settings"
 homepage = "https://github.com/LILYGO-UI/settings"
@@ -71,13 +71,17 @@ caption = "Confirm design and full-charge capacities before saving."
 path = "assets/previews/settings-battery-charging.png"
 caption = "BQ25890 input and charge current controls."
 
+[[project.assets.screenshots]]
+path = "assets/previews/settings-keyboard.png"
+caption = "Keyboard settings with Pinyin as the default input method."
+
 [[project.permissions]]
 id = "network"
-reason = "Inspect networking; allow existing administrator users to join or forget Wi-Fi networks and toggle SSH through narrowly authorized system commands."
+reason = "Inspect networking; allow existing administrator users to toggle Wi-Fi, join or forget Wi-Fi networks, and toggle SSH through narrowly authorized system commands."
 
 [[project.permissions]]
 id = "bluetooth"
-reason = "Inspect, enable, pair, and disconnect Bluetooth devices through BlueZ."
+reason = "Control Bluetooth through BlueZ and discover, pair, connect, disconnect, or forget devices."
 
 [[project.permissions]]
 id = "serial"

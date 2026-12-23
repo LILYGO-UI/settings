@@ -43,6 +43,9 @@ struct ValueRow {
 [[nodiscard]] lv_obj_t *create_page(lv_obj_t *parent, const char *name);
 [[nodiscard]] lv_obj_t *create_surface(lv_obj_t *parent, const char *name = nullptr);
 [[nodiscard]] lv_obj_t *create_group(lv_obj_t *parent, const char *name = nullptr);
+[[nodiscard]] lv_obj_t *create_text_button(lv_obj_t *parent, const char *name, const char *text,
+                                           theme::SemanticColor color = theme::accent);
+[[nodiscard]] lv_obj_t *create_info_button(lv_obj_t *row, const char *name);
 [[nodiscard]] lv_obj_t *create_section_label(lv_obj_t *parent, const char *text, const char *name = nullptr);
 [[nodiscard]] DetailHeader create_detail_header(lv_obj_t *parent, const char *title, const char *back_name = nullptr);
 [[nodiscard]] ToggleRow create_toggle_row(lv_obj_t *parent, const char *title, const char *row_name = nullptr,

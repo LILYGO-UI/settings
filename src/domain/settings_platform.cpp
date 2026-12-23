@@ -3,6 +3,7 @@
 #include "domain/platform_hardware.hpp"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -367,8 +368,21 @@ int settings_bluetooth_parse_devices(const char *output, settings_bluetooth_devi
                 snprintf(details_copy, sizeof(details_copy), "%s", details);
                 trim(details_copy);
 
-                bool paired_known = false;
-                bool paired       = false;
+                bool paired_known     = false;
+                bool paired           = false;
+                bool connected_known  = false;
+                bool connected        = false;
+                const bool le_hid     = strstr(details_copy, "\tLE-HID: yes") != nullptr;
+                char *connected_field = strstr(details_copy, "\tConnected:");
+                if (!connected_field) connected_field = strstr(details_copy, " Connected:");
+                if (connected_field) {
+                    const char *connected_value = connected_field + 11;
+                    while (*connected_value == ' ' || *connected_value == '\t') ++connected_value;
+                    connected_known = true;
+                    connected = strncmp(connected_value, "yes", 3) == 0 ||
+                                strncmp(connected_value, "true", 4) == 0 || *connected_value == '1';
+                    *connected_field = '\0';
+                }
                 char *paired_field = strstr(details_copy, "\tPaired:");
                 if (!paired_field) paired_field = strstr(details_copy, " Paired:");
                 if (!paired_field && strncmp(details_copy, "Paired:", 7) == 0) paired_field = details_copy;
@@ -420,6 +434,11 @@ int settings_bluetooth_parse_devices(const char *output, settings_bluetooth_devi
                         devices->items[index].paired       = paired;
                         devices->items[index].paired_known = true;
                     }
+                    if (index < devices->count && connected_known) {
+                        devices->items[index].connected       = connected;
+                        devices->items[index].connected_known = true;
+                    }
+                    if (index < devices->count && le_hid) devices->items[index].le_hid = true;
                 }
             }
         }
@@ -428,14 +447,65 @@ int settings_bluetooth_parse_devices(const char *output, settings_bluetooth_devi
     return devices->count ? SETTINGS_BACKEND_OK : SETTINGS_BACKEND_NOT_FOUND;
 }
 
+static bool is_bluetooth_name_value(const char *name, const char *address)
+{
+    if (!name || !*name) return false;
+
+    const size_t length = strlen(name);
+    if (length == 12U) {
+        bool hexadecimal = true;
+        for (size_t index = 0; index < length; ++index) {
+            const char character = name[index];
+            if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                  (character >= 'A' && character <= 'F'))) {
+                hexadecimal = false;
+                break;
+            }
+        }
+        if (hexadecimal) return false;
+    } else if (length == 17U) {
+        bool address_like = true;
+        for (size_t index = 0; index < length; ++index) {
+            const char character = name[index];
+            if ((index + 1U) % 3U == 0U) {
+                if (character != ':' && character != '-') {
+                    address_like = false;
+                    break;
+                }
+            } else if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') ||
+                         (character >= 'A' && character <= 'F'))) {
+                address_like = false;
+                break;
+            }
+        }
+        if (address_like) return false;
+    }
+
+    char normalized[SETTINGS_VALUE_MAX] = {};
+    const size_t copy_length = length < sizeof(normalized) - 1U ? length : sizeof(normalized) - 1U;
+    for (size_t index = 0; index < copy_length; ++index)
+        normalized[index] = (char)tolower((unsigned char)name[index]);
+    normalized[copy_length] = '\0';
+    if (strcmp(normalized, "unknown") == 0 || strcmp(normalized, "unknown device") == 0 ||
+        strcmp(normalized, "(unknown)") == 0 || strcmp(normalized, "n/a") == 0 || strcmp(normalized, "--") == 0)
+        return false;
+
+    if (!address || strlen(address) != length) return true;
+    for (size_t index = 0; index < length; ++index) {
+        if (tolower((unsigned char)name[index]) != tolower((unsigned char)address[index])) return true;
+    }
+    return false;
+}
+
 int settings_bluetooth_parse_info(const char *output, settings_bluetooth_device_t *device)
 {
     if (!output || !device) return SETTINGS_BACKEND_ERROR;
     memset(device, 0, sizeof(*device));
     const char *cursor = output;
-    bool address_found        = false;
-    bool name_found           = false;
-    bool canonical_name_found = false;
+    bool address_found = false;
+    bool direct_info = false;
+    char name_candidate[SETTINGS_VALUE_MAX] = {};
+    char alias_candidate[SETTINGS_VALUE_MAX] = {};
     while (*cursor) {
         const char *end = strchr(cursor, '\n');
         size_t length   = end ? (size_t)(end - cursor) : strlen(cursor);
@@ -446,13 +516,17 @@ int settings_bluetooth_parse_info(const char *output, settings_bluetooth_device_
         strip_ansi(line);
         trim(line);
         const char *device_line = NULL;
-        if (strncmp(line, "Device ", 7) == 0)
+        if (strncmp(line, "Device ", 7) == 0) {
             device_line = line;
-        else if (strncmp(line, "[NEW] Device ", 13) == 0 || strncmp(line, "[CHG] Device ", 13) == 0)
+            // Ignore unrelated scan events when bluetoothctl has a direct info reply.
+            direct_info = true;
+            name_candidate[0] = alias_candidate[0] = '\0';
+        } else if (!direct_info &&
+                   (strncmp(line, "[NEW] Device ", 13) == 0 || strncmp(line, "[CHG] Device ", 13) == 0))
             device_line = line + 6;  // Strip the event prefix, retaining "Device ...".
 
         const char *field_value = NULL;
-        bool canonical_field    = false;
+        bool alias_field       = false;
         if (device_line) {
             const char *address = device_line + 7;
             if (strlen(address) >= 17U) {
@@ -461,21 +535,21 @@ int settings_bluetooth_parse_info(const char *output, settings_bluetooth_device_
                 parsed[17] = '\0';
                 if (is_bluetooth_address(parsed)) {
                     snprintf(device->address, sizeof(device->address), "%s", parsed);
-                    address_found       = true;
+                    address_found = true;
                     const char *details = address + 17U;
                     while (*details == ' ' || *details == '\t') ++details;
                     if (strncmp(details, "Name:", 5) == 0) {
-                        field_value     = details + 5;
-                        canonical_field = true;
+                        field_value = details + 5;
                     } else if (strncmp(details, "Alias:", 6) == 0) {
                         field_value = details + 6;
+                        alias_field = true;
                     }
                 }
             }
         }
         if (!field_value && (strncmp(line, "Name:", 5) == 0 || strncmp(line, "Alias:", 6) == 0)) {
-            field_value     = line + (line[0] == 'N' ? 5 : 6);
-            canonical_field = line[0] == 'N';
+            field_value = line + (line[0] == 'N' ? 5 : 6);
+            alias_field = line[0] == 'A';
         }
         if (strncmp(line, "Paired:", 7) == 0) {
             const char *value = line + 7;
@@ -483,17 +557,31 @@ int settings_bluetooth_parse_info(const char *output, settings_bluetooth_device_
             device->paired       = strncmp(value, "yes", 3) == 0 || strncmp(value, "true", 4) == 0 || *value == '1';
             device->paired_known = true;
         }
+        if (strncmp(line, "Connected:", 10) == 0) {
+            const char *value = line + 10;
+            while (*value == ' ' || *value == '\t') ++value;
+            device->connected       = strncmp(value, "yes", 3) == 0 || strncmp(value, "true", 4) == 0 || *value == '1';
+            device->connected_known = true;
+        }
         if (field_value) {
             while (*field_value == ' ' || *field_value == '\t') ++field_value;
-            if (*field_value && (!canonical_name_found || canonical_field)) {
-                snprintf(device->name, sizeof(device->name), "%s", field_value);
-                name_found = true;
-                if (canonical_field) canonical_name_found = true;
+            if (*field_value) {
+                snprintf(alias_field ? alias_candidate : name_candidate, SETTINGS_VALUE_MAX, "%s", field_value);
             }
         }
         cursor = end ? end + 1 : cursor + strlen(cursor);
     }
-    if (!address_found || !name_found) return SETTINGS_BACKEND_NOT_FOUND;
+
+    // Alias is the user-facing BlueZ name. Prefer it when it is usable, but
+    // fall back to Name when BlueZ leaves Alias at the device address.
+    const char *selected = NULL;
+    if (is_bluetooth_name_value(alias_candidate, device->address))
+        selected = alias_candidate;
+    else if (is_bluetooth_name_value(name_candidate, device->address))
+        selected = name_candidate;
+    if (selected) snprintf(device->name, sizeof(device->name), "%s", selected);
+    if (!address_found || (!selected && !device->paired_known && !device->connected_known))
+        return SETTINGS_BACKEND_NOT_FOUND;
     return SETTINGS_BACKEND_OK;
 }
 
@@ -510,8 +598,8 @@ int settings_bluetooth_parse_show(const char *output, settings_bluetooth_control
         if (length >= sizeof(line)) length = sizeof(line) - 1U;
         memcpy(line, cursor, length);
         line[length] = '\0';
+        strip_ansi(line);
         trim(line);
-
         if (strncmp(line, "Controller ", 11) == 0) {
             const char *address         = line + 11;
             const char *space           = strchr(address, ' ');

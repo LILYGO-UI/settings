@@ -60,6 +60,9 @@ typedef struct settings_bluetooth_device {
     char name[SETTINGS_VALUE_MAX];
     bool paired;
     bool paired_known;
+    bool connected;
+    bool connected_known;
+    bool le_hid;
 } settings_bluetooth_device_t;
 
 typedef struct settings_bluetooth_device_list {

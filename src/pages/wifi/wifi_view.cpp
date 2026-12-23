@@ -12,6 +12,8 @@
 namespace lilygo::settings {
 namespace {
 
+using components::create_text_button;
+
 void constrain_width(lv_obj_t *object)
 {
     lv_obj_set_width(object, LV_PCT(100));
@@ -29,22 +31,6 @@ lv_obj_t *create_dialog_button(lv_obj_t *parent, const char *name, const char *t
     lv_obj_set_style_bg_color(button, lv_color_hex(background.rgb), 0);
     lv_obj_t *label = components::create_label(button, text, 22, components::theme::accent_content);
     lv_obj_set_size(label, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_center(label);
-    return button;
-}
-
-lv_obj_t *create_text_button(lv_obj_t *parent, const char *name, const char *text)
-{
-    lv_obj_t *button = lv_button_create(parent);
-    lv_obj_remove_style_all(button);
-    lv_obj_set_name_static(button, name);
-    lv_obj_set_size(button, LV_PCT(100), 52);
-    lv_obj_set_style_bg_color(button, lv_color_hex(components::theme::container_background.rgb), 0);
-    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(button, lv_color_hex(components::theme::pressed_background.rgb), LV_STATE_PRESSED);
-    lv_obj_set_style_radius(button, 10, 0);
-    auto *label = components::create_label(button, text, 18, components::theme::accent);
-    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(label);
     return button;
 }
@@ -521,12 +507,8 @@ lv_obj_t *WifiView::add_info_button(lv_obj_t *row, const char *name, std::size_t
     auto *lock = lv_obj_get_child(row, 3);
     lv_obj_set_grid_cell(lock, LV_GRID_ALIGN_CENTER, 2, 1, LV_GRID_ALIGN_CENTER, 0, 2);
     lv_obj_add_flag(lv_obj_get_child(row, 4), LV_OBJ_FLAG_HIDDEN);
-    auto *info = create_text_button(row, "settings_wifi_info", "\xEF\x81\x9A");  // Font Awesome info-circle.
-    lv_obj_set_name(info, name);
-    lv_obj_set_size(info, 44, 44);
-    lv_obj_set_style_radius(info, 22, 0);
+    auto *info = components::create_info_button(row, name);
     lv_obj_set_grid_cell(info, LV_GRID_ALIGN_CENTER, 3, 1, LV_GRID_ALIGN_CENTER, 0, 2);
-    lv_obj_remove_flag(info, LV_OBJ_FLAG_EVENT_BUBBLE);
     lv_obj_set_user_data(info, reinterpret_cast<void *>(index + 1U));
     lv_obj_add_event_cb(info, callback, LV_EVENT_CLICKED, this);
     return info;

@@ -50,7 +50,7 @@ public:
         return {
             path("net"),    path("rfkill"),  path("power"), path("os-release"), path("model"),
             path("serial"), path("meminfo"), path(),        path("nmcli"),      path("bluetoothctl"),
-            path("sudo"),    path("missing-bluetooth-dbus"),
+            path("missing-bluetooth-pair"), path("sudo"),   path("missing-bluetooth-dbus"), path("sbin/rfkill"),
         };
     }
 
@@ -73,7 +73,10 @@ public:
         set_environment("LILYGO_UI_RASPI_CONFIG", path("raspi-config"));
         set_environment("LILYGO_UI_RUNNING_CMDLINE", path("running-cmdline"));
         set_environment("CM0_BLUETOOTHCTL", values.bluetoothctl);
+        set_environment("LILYGO_UI_BLUETOOTH_PAIR_HELPER", path("missing-bluetooth-pair"));
         set_environment("LILYGO_UI_HAPTICS_DRIVER_DIR", path("haptics"));
+        set_environment("XDG_CONFIG_HOME", path("config"));
+        set_environment("LILYGO_UI_PINYIN_DICTIONARY", path("pinyin-v1.tsv"));
         set_environment("CM0_TEST_COMMAND_LOG", command_log_path());
         set_environment("CM0_TEST_WIFI_OUTPUT", wifi_output_path());
         set_environment("CM0_TEST_WIFI_RADIO", wifi_radio_path());
@@ -81,6 +84,8 @@ public:
         set_environment("CM0_TEST_BLUETOOTH_POWER", bluetooth_power_path());
         set_environment("CM0_TEST_BLUETOOTH_DEVICES_OUTPUT", bluetooth_devices_output_path());
         set_environment("CM0_TEST_ETHERNET_PROFILE", ethernet_profile_path());
+        set_environment("CM0_TEST_ETHERNET_DETAILS", ethernet_details_path());
+        set_environment("CM0_TEST_ETHERNET_PROFILE_SETTINGS", ethernet_profile_settings_path());
         set_environment("CM0_TEST_ETHERNET_MODIFY", ethernet_modify_path());
         set_environment("CM0_TEST_ETHERNET_UP", ethernet_up_path());
     }
@@ -129,6 +134,16 @@ public:
     [[nodiscard]] std::string ethernet_profile_path() const
     {
         return path("ethernet-profile");
+    }
+
+    [[nodiscard]] std::string ethernet_details_path() const
+    {
+        return path("ethernet-details");
+    }
+
+    [[nodiscard]] std::string ethernet_profile_settings_path() const
+    {
+        return path("ethernet-profile-settings");
     }
 
     [[nodiscard]] std::string ethernet_modify_path() const
@@ -215,6 +230,7 @@ private:
 
     void populate()
     {
+        write("pinyin-v1.tsv", "LILYGO_PINYIN_1\nni\tni\t你\n");
         write("serial-console", "1\n");
         write("serial-requires-authorization", "");
         write("reboot-requires-authorization", "");
@@ -246,6 +262,10 @@ printf 'sudo %s\n' "$*" >> commands.log
 [ "$1" = -n ] && [ "$2" = -- ] || exit 2
 shift 2
 case "$*" in
+  "$PWD/sbin/rfkill unblock bluetooth")
+    [ ! -f bluetooth-sudo-denied ] || exit 1
+    export LILYGO_TEST_AUTHORIZED_BLUETOOTH=1
+    ;;
   "$PWD/raspi-config nonint do_serial_cons 0"|"$PWD/raspi-config nonint do_serial_cons 1")
     [ ! -f serial-sudo-denied ] || { printf 'sudo: a password is required\n' >&2; exit 1; }
     export LILYGO_TEST_AUTHORIZED_SERIAL=1
@@ -260,6 +280,10 @@ case "$*" in
     [ ! -f ssh-sudo-denied ] || { printf 'sudo: a password is required\n' >&2; exit 1; }
     [ ! -f ssh-no-new-privileges ] || { printf "sudo: The 'no new privileges' flag is set, which prevents sudo from running as root\n" >&2; exit 1; }
     export LILYGO_TEST_AUTHORIZED_SSH=1
+    ;;
+  "$PWD/nmcli radio wifi on"|"$PWD/nmcli radio wifi off")
+    [ ! -f wifi-sudo-denied ] || { printf 'sudo: a password is required\n' >&2; exit 1; }
+    export CM0_TEST_WIFI_POWER_AUTHORIZED=1
     ;;
   "$PWD/nmcli"\ *)
     [ ! -f ethernet-sudo-denied ] || { printf 'sudo: a password is required\n' >&2; exit 1; }
@@ -391,6 +415,16 @@ esac
               "Device AA:BB:CC:DD:EE:01 Keyboard\tPaired: yes\n"
               "Device AA:BB:CC:DD:EE:02 Studio Speaker\tPaired: yes\n");
         write("ethernet-profile", "Wired connection 1\n");
+        write("ethernet-details",
+              "GENERAL.CONNECTION:Wired connection 1\n"
+              "IP4.ADDRESS[1]:192.168.8.158/24\n"
+              "IP4.GATEWAY:192.168.8.1\n"
+              "IP4.DNS[1]:192.168.8.1\n");
+        write("ethernet-profile-settings",
+              "ipv4.method:auto\n"
+              "ipv4.addresses:--\n"
+              "ipv4.gateway:--\n"
+              "ipv4.dns:--\n");
         write("ethernet-modify", "");
         write("ethernet-up", "");
         write("wifi-output",
@@ -447,7 +481,14 @@ esac
               "  *'device wifi list'*) cat \"$CM0_TEST_WIFI_OUTPUT\" ;;\n"
               "  *'device show eth0'*)\n"
               "    [ ! -f ethernet-profile-fail ] || exit 1\n"
-              "    cat \"$CM0_TEST_ETHERNET_PROFILE\"\n"
+              "    if [ \"$*\" = '-t -f GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS device show eth0' ]; then\n"
+              "      cat \"$CM0_TEST_ETHERNET_DETAILS\"\n"
+              "    else\n"
+              "      cat \"$CM0_TEST_ETHERNET_PROFILE\"\n"
+              "    fi\n"
+              "    ;;\n"
+              "  *'connection show Wired connection 1'*)\n"
+              "    cat \"$CM0_TEST_ETHERNET_PROFILE_SETTINGS\"\n"
               "    ;;\n"
               "  *'connection modify'*)\n"
               "    [ ! -f ethernet-modify-fail ] || exit 1\n"
@@ -463,10 +504,18 @@ esac
               "    [ -n \"$secret\" ] || exit 5\n"
               "    ;;\n"
               "  *'radio wifi off'*)\n"
+              "    if [ \"$CM0_TEST_WIFI_POWER_REQUIRES_ROOT\" = 1 ] && [ \"$CM0_TEST_WIFI_POWER_AUTHORIZED\" != 1 ]; then\n"
+              "      printf 'NetworkManager radio permission denied\\n' >&2\n"
+              "      exit 1\n"
+              "    fi\n"
               "    printf 'disabled\\n' > \"$CM0_TEST_WIFI_RADIO\"\n"
               "    [ ! -f \"$CM0_RFKILL_DIR/rfkill0/soft\" ] || printf '1\\n' > \"$CM0_RFKILL_DIR/rfkill0/soft\"\n"
               "    ;;\n"
               "  *'radio wifi on'*)\n"
+              "    if [ \"$CM0_TEST_WIFI_POWER_REQUIRES_ROOT\" = 1 ] && [ \"$CM0_TEST_WIFI_POWER_AUTHORIZED\" != 1 ]; then\n"
+              "      printf 'NetworkManager radio permission denied\\n' >&2\n"
+              "      exit 1\n"
+              "    fi\n"
               "    printf 'enabled\\n' > \"$CM0_TEST_WIFI_RADIO\"\n"
               "    [ ! -f \"$CM0_RFKILL_DIR/rfkill0/soft\" ] || printf '0\\n' > \"$CM0_RFKILL_DIR/rfkill0/soft\"\n"
               "    ;;\n"
@@ -493,8 +542,11 @@ esac
               "    printf 'Controller AA:BB:CC:DD:EE:FF LILYGO [default]\\n\\tPowered: %s\\n' \"$powered\"\n"
               "    ;;\n"
               "  *'scan on'*) printf '[CHG] Device AA:BB:CC:DD:EE:09 RSSI: -55\\n' ;;\n"
-              "  *'info AA:BB:CC:DD:EE:01'*) printf 'Device AA:BB:CC:DD:EE:01\\n\\tName: Keyboard\\n\\tAlias: Keyboard\\n' ;;\n"
-              "  *'info AA:BB:CC:DD:EE:02'*) printf 'Device AA:BB:CC:DD:EE:02\\n\\tName: Studio Speaker\\n\\tAlias: Studio Speaker\\n' ;;\n"
+              "  *'info AA:BB:CC:DD:EE:01'*)\n"
+              "    state=no; [ ! -f \"$0.connected\" ] || state=$(cat \"$0.connected\")\n"
+              "    printf 'Device AA:BB:CC:DD:EE:01\\n\\tName: Keyboard\\n\\tAlias: Keyboard\\n\\tPaired: yes\\n\\tConnected: %s\\n' \"$state\" ;;\n"
+              "  *'info AA:BB:CC:DD:EE:02'*) printf 'Device AA:BB:CC:DD:EE:02\\n\\tName: Studio Speaker\\n\\tAlias: Studio Speaker\\n\\tPaired: yes\\n\\tConnected: no\\n' ;;\n"
+              "  *'info AA:BB:CC:DD:EE:03'*) printf 'Device AA:BB:CC:DD:EE:03\\n\\tName: Gamepad\\n\\tAlias: Gamepad\\n\\tPaired: yes\\n\\tConnected: yes\\n' ;;\n"
               "  devices)\n"
               "    if [ \"$CM0_TEST_BLUETOOTH_DEVICES_FAIL\" = 1 ]; then\n"
               "      printf 'Unable to list devices\\n' >&2\n"
@@ -502,8 +554,14 @@ esac
               "    fi\n"
               "    cat \"$CM0_TEST_BLUETOOTH_DEVICES_OUTPUT\"\n"
               "    ;;\n"
-              "  paired-devices) cat \"$CM0_TEST_BLUETOOTH_DEVICES_OUTPUT\" ;;\n"
+              "  paired-devices|*'devices Paired'*) cat \"$CM0_TEST_BLUETOOTH_DEVICES_OUTPUT\" ;;\n"
               "  *'pair '*) printf 'Pairing successful\\n' ;;\n"
+              "  *'trust '*) printf 'trust succeeded\\n' ;;\n"
+              "  'disconnect AA:BB:CC:DD:EE:01') echo no > \"$0.connected\" ;;\n"
+              "  'connect AA:BB:CC:DD:EE:01') echo yes > \"$0.connected\" ;;\n"
+              "  'remove AA:BB:CC:DD:EE:01')\n"
+              "    printf 'Device AA:BB:CC:DD:EE:02 Studio Speaker\\tPaired: yes\\n' > \"$CM0_TEST_BLUETOOTH_DEVICES_OUTPUT\" ;;\n"
+              "  *'connect '*) printf 'Connection successful\\n' ;;\n"
               "  *'power off'*) printf 'no\\n' > \"$CM0_TEST_BLUETOOTH_POWER\" ;;\n"
               "  *'power on'*) printf 'yes\\n' > \"$CM0_TEST_BLUETOOTH_POWER\" ;;\n"
               "esac\n",

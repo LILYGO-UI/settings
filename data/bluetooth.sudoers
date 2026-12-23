@@ -1,0 +1,2 @@
+# Allow existing device administrators to release the Bluetooth software block from the Launcher session.
+%sudo ALL=(root) NOPASSWD: /usr/sbin/rfkill unblock bluetooth

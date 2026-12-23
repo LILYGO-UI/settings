@@ -69,7 +69,7 @@ CMake 在配置阶段通过 LPM 读取并校验 `lpm.toml`，然后在构建目�
 变量、应用身份头文件、Launcher manifest、desktop 文件和 AppStream 元数据。
 `data/*.in` 只能保留通用模板，不得重复写入专属于应用的值。
 
-Keyboard 页面提供按键震动强度设置，设置页同时保留 Wi-Fi、Bluetooth、Ethernet、Cellular、Battery、General 和 About 页面。
+Keyboard 页面提供拼音输入开关和按键震动强度设置。安装 `lilygo-ui-pinyin` 词库后，可为当前用户设置默认输入语言。新版 AppKit 的普通输入框支持单按 Shift 即时切换中英文，也支持 Ctrl + 空格和「中 / EN」按钮。设置页同时保留 Wi-Fi、Bluetooth、Ethernet、Cellular、Battery、General 和 About 页面。
 
 Wi-Fi 页面以 iOS 风格的圆角分组展示当前网络、已知网络和其他网络。已知网络来自
 NetworkManager 保存在设备上的连接配置，离开覆盖范围后仍保留，点击后按 UUID 重连，
@@ -78,7 +78,8 @@ NetworkManager 保存在设备上的连接配置，离开覆盖范围后仍保�
 DNS 服务器、搜索域、接口、MAC 和 MTU。详情为只读；缺失数据以 `--` 表示。
 忽略网络必须再次确认，成功后才移除所选连接配置；授权失败会显示错误。加入和忽略
 网络通过 `sudo -n` 执行，完整 Debian 包提供面向现有管理员用户的有限 Wi-Fi 命令
-授权；密码通过标准输入传递，不出现在进程参数中。Wi-Fi 开关沿用平台原有权限。
+授权；密码通过标准输入传递，不出现在进程参数中。Wi-Fi 开关同样使用包内固定的
+有限授权，不会因权限不足而静默回弹。
 
 Ethernet 页面内联显示 IPv4 配置模式下拉框，不使用独立配置弹窗，可选择 DHCP 或手动。DHCP 模式下
 IP Address、Subnet Mask、Gateway 不可修改；手动模式下启用这些字段，DNS 在两种模式下

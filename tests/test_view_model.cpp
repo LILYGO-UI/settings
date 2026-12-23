@@ -386,6 +386,28 @@ void test_wifi_commands_and_publication()
     lv_observer_remove(observer);
 }
 
+void test_wifi_power_uses_restricted_sudo_policy()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    assert(setenv("CM0_TEST_WIFI_POWER_REQUIRES_ROOT", "1", 1) == 0);
+
+    SettingsViewModel view_model(fixture.environment());
+    view_model.refresh();
+    drain_commands(view_model);
+    assert(view_model.wifi().presentation().enabled);
+
+    view_model.wifi().set_enabled(false);
+    assert(view_model.busy());
+    drain_commands(view_model);
+
+    assert(!view_model.wifi().presentation().enabled);
+    assert(read_file(fixture.wifi_radio_path()) == "disabled\n");
+    assert(fixture.command_log().find("sudo -n -- " + fixture.path("nmcli") + " radio wifi off") !=
+           std::string::npos);
+    assert(unsetenv("CM0_TEST_WIFI_POWER_REQUIRES_ROOT") == 0);
+}
+
 void test_bluetooth_commands_and_publication()
 {
     SettingsFixture fixture;
@@ -405,9 +427,18 @@ void test_bluetooth_commands_and_publication()
     bluetooth.connect(0);
     assert(runner.busy());
     auto result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_trust);
+    bluetooth.command_finished(result);
+    assert(runner.busy());
+    result = wait_for_result(runner);
     assert(result.command == SettingsCommand::bluetooth_connect);
     bluetooth.command_finished(result);
+    assert(runner.busy());
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_verify_connection);
+    bluetooth.command_finished(result);
     assert(bluetooth.presentation().status == "Connected");
+    assert(bluetooth.devices()[0].connected);
     assert(lv_subject_get_int(bluetooth.revision_subject()) > revision);
     assert(fixture.command_log().find("connect AA:BB:CC:DD:EE:01") != std::string::npos);
 
@@ -417,10 +448,32 @@ void test_bluetooth_commands_and_publication()
     result = wait_for_result(runner);
     assert(result.command == SettingsCommand::bluetooth_pair);
     bluetooth.command_finished(result);
-    assert(bluetooth.presentation().status == "Paired");
-    assert(bluetooth.devices().size() == 1);
-    assert(bluetooth.devices()[0].paired);
-    assert(fixture.command_log().find("pair AA:BB:CC:DD:EE:03") != std::string::npos);
+    assert(runner.busy());
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_verify_pair);
+    bluetooth.command_finished(result);
+    assert(runner.busy());
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_trust);
+    bluetooth.command_finished(result);
+    assert(runner.busy());
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_connect);
+    bluetooth.command_finished(result);
+    assert(runner.busy());
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_verify_connection);
+    bluetooth.command_finished(result);
+    assert(bluetooth.presentation().status == "Connected");
+    assert(bluetooth.devices().size() == 2);
+    const auto gamepad = std::find_if(bluetooth.devices().begin(), bluetooth.devices().end(),
+                                      [](const BluetoothDevice &device) { return device.name == "Gamepad"; });
+    assert(gamepad != bluetooth.devices().end() && gamepad->paired);
+    const auto pairing_log = fixture.command_log();
+    assert(pairing_log.find("pair AA:BB:CC:DD:EE:03") != std::string::npos);
+    assert(pairing_log.find("--timeout") == std::string::npos);
+    assert(pairing_log.find("trust AA:BB:CC:DD:EE:03") != std::string::npos);
+    assert(pairing_log.find("connect AA:BB:CC:DD:EE:03") != std::string::npos);
 
     model.clear_bluetooth_devices();
     bluetooth.scan();
@@ -443,17 +496,317 @@ void test_bluetooth_commands_and_publication()
     bluetooth.command_finished({SettingsCommand::bluetooth_devices, false, "Unable to list devices\n"});
     assert(bluetooth.devices().size() == 2);
     bluetooth.command_finished({SettingsCommand::bluetooth_devices, true, ""});
-    assert(bluetooth.devices().empty());
-    assert(bluetooth.presentation().status == "No Devices Found");
+    assert(bluetooth.devices().size() == 2);
+    assert(bluetooth.presentation().status == "Devices Updated");
 
     bluetooth.set_enabled(false);
     assert(runner.busy());
     result = wait_for_result(runner);
     assert(result.command == SettingsCommand::bluetooth_power);
     bluetooth.command_finished(result);
+    assert(bluetooth.presentation().enabled); // Last confirmed state until BlueZ replies to show.
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_verify_power);
+    bluetooth.command_finished(result);
     assert(!bluetooth.presentation().enabled);
     assert(read_file(fixture.path("rfkill/rfkill1/soft")) == "0\n");
     assert(read_file(fixture.bluetooth_power_path()) == "no\n");
+}
+
+void test_bluetooth_power_can_interrupt_search()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    SettingsModel model(fixture.environment());
+    model.refresh_connectivity();
+    assert(model.update_network_manager_wifi_radio("enabled\n"));
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF LILYGO [default]\n"
+                                             "\tPowered: yes\n"));
+
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    bluetooth.scan();
+    assert(runner.busy());
+    assert(runner.active_command() == SettingsCommand::bluetooth_scan);
+    assert(bluetooth.presentation().control_enabled);
+
+    bluetooth.set_enabled(false);
+    assert(runner.busy());
+    assert(runner.active_command() == SettingsCommand::bluetooth_power);
+
+    auto result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_power);
+    bluetooth.command_finished(result);
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_verify_power);
+    bluetooth.command_finished(result);
+
+    assert(!bluetooth.presentation().enabled);
+    assert(fixture.command_log().find("power off") != std::string::npos);
+}
+
+void test_bluetooth_device_management()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    SettingsModel model(fixture.environment());
+    model.refresh_connectivity();
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF Lab\n\tPowered: yes\n"));
+    const auto keyboard = "AA:BB:CC:DD:EE:01";
+    assert(
+        model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:01 Keyboard\tPaired: yes\tConnected: yes\n"
+                                       "Device AA:BB:CC:DD:EE:02 Keyboard\tPaired: yes\tConnected: no\n"));
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    auto complete = [&](SettingsCommand command) {
+        assert(runner.active_command() == command);
+        bluetooth.command_finished(wait_for_result(runner));
+    };
+    bluetooth.start_continuous_scan();
+    bluetooth.connect(0);
+    assert(bluetooth.managed_device() == model.bluetooth_device(keyboard));
+    bluetooth.confirm_forget();  // No confirmation was requested.
+    assert(runner.active_command() == SettingsCommand::bluetooth_scan);
+    bluetooth.toggle_connection();
+    assert(bluetooth.presentation().device_status == "Disconnecting...");
+    assert(bluetooth.presentation().connecting_address.empty());
+    assert(!bluetooth.presentation().control_enabled);
+    bluetooth.open_device(1);
+    bluetooth.request_forget();
+    assert(!bluetooth.presentation().confirming_forget);
+    complete(SettingsCommand::bluetooth_disconnect);
+    assert(bluetooth.managed_device()->connected);  // Wait for the info readback.
+    complete(SettingsCommand::bluetooth_verify_disconnect);
+    assert(!bluetooth.managed_device()->connected && bluetooth.managed_device()->paired);
+    assert(bluetooth.resume_pending_scan());
+    bluetooth.toggle_connection();
+    complete(SettingsCommand::bluetooth_trust);
+    complete(SettingsCommand::bluetooth_connect);
+    complete(SettingsCommand::bluetooth_verify_connection);
+    assert(bluetooth.managed_device()->connected);
+    assert(bluetooth.resume_pending_scan());
+    bluetooth.request_forget();
+    assert(bluetooth.presentation().confirming_forget);
+    assert(
+        model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:02 Keyboard\tPaired: yes\n"
+                                       "Device AA:BB:CC:DD:EE:01 Keyboard\tPaired: yes\n"));
+    bluetooth.publish();
+    assert(bluetooth.managed_device() == &bluetooth.devices()[1]);
+    bluetooth.confirm_forget();
+    bluetooth.confirm_forget();
+    complete(SettingsCommand::bluetooth_forget);
+    assert(bluetooth.managed_device()->paired);
+    complete(SettingsCommand::bluetooth_verify_forget);
+    assert(!bluetooth.managed_device() && bluetooth.devices().size() == 1);
+    assert(bluetooth.devices().front().address == "AA:BB:CC:DD:EE:02" && bluetooth.devices().front().paired);
+    assert(bluetooth.resume_pending_scan());
+    bluetooth.stop_continuous_scan();
+    const auto log = fixture.command_log();
+    assert(log.find("remove AA:BB:CC:DD:EE:01") != std::string::npos);
+    assert(log.find("EE:02") == std::string::npos && log.find("power ") == std::string::npos);
+}
+
+void test_bluetooth_management_failures()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    fixture.write("bluetoothctl", R"SH(#!/bin/sh
+case "$1" in
+  disconnect|remove) exit 0 ;;
+  info) printf 'Device %s\n\tPaired: yes\n\tConnected: yes\n' "$2" ;;
+  devices) echo "Device AA:BB:CC:DD:EE:01 Keyboard" ;;
+  *) exit 1 ;;
+esac
+)SH",
+                  0700);
+    SettingsModel model(fixture.environment());
+    model.refresh_connectivity();
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF Lab\n\tPowered: yes\n"));
+    assert(
+        model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:01 Keyboard\tPaired: yes\tConnected: yes\n"
+                                       "Device AA:BB:CC:DD:EE:02 Nearby\tPaired: no\n"));
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    bluetooth.start_continuous_scan();
+    bluetooth.open_device(1);
+    assert(!bluetooth.managed_device());
+    bluetooth.open_device(0);
+    bluetooth.toggle_connection();
+    bluetooth.command_finished(wait_for_result(runner));
+    bluetooth.command_finished(wait_for_result(runner));
+    assert(bluetooth.presentation().device_status == "Disconnect Failed");
+    assert(bluetooth.managed_device()->connected && bluetooth.managed_device()->paired);
+    bluetooth.request_forget();
+    bluetooth.confirm_forget();
+    bluetooth.command_finished(wait_for_result(runner));
+    bluetooth.command_finished(wait_for_result(runner));
+    assert(bluetooth.resume_pending_scan());
+    assert(bluetooth.presentation().device_status == "Cannot Verify Removal");
+    assert(bluetooth.managed_device()->paired && bluetooth.managed_device()->connected);
+    bluetooth.request_forget();
+    bluetooth.stop_continuous_scan();
+    bluetooth.confirm_forget();
+    assert(!runner.busy() && !bluetooth.managed_device() && !bluetooth.presentation().confirming_forget);
+}
+
+void test_bluetooth_pair_requires_verified_bond()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    SettingsModel model(fixture.environment());
+    model.refresh_connectivity();
+    assert(model.update_network_manager_wifi_radio("enabled\n"));
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF LILYGO [default]\n"
+                                             "\tPowered: yes\n"));
+    assert(model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:03 Gamepad\tPaired: no\n"));
+
+    // The command may report Pairing successful before BlueZ has committed the
+    // bond.  Settings must verify Paired: yes before moving to trust/connect.
+    fixture.write("bluetooth-devices-output", "Device AA:BB:CC:DD:EE:03 Gamepad\tPaired: no\n");
+    fixture.write("bluetoothctl", "#!/bin/sh\n"
+                                "printf '%s\n' \"$*\" >> \"$CM0_TEST_COMMAND_LOG\"\n"
+                                "case \"$*\" in\n"
+                                "  show) printf 'Controller AA:BB:CC:DD:EE:FF LILYGO [default]\n\tPowered: yes\n' ;;\n"
+                                "  *'pair '*) printf 'Pairing successful\n' ;;\n"
+                                "  *'info AA:BB:CC:DD:EE:03'*) printf 'Device AA:BB:CC:DD:EE:03\n\tName: Gamepad\n\tPaired: no\n\tConnected: no\n' ;;\n"
+                                "esac\n", 0700);
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    bluetooth.connect(0);
+    auto result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_pair);
+    bluetooth.command_finished(result);
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_verify_pair);
+    bluetooth.command_finished(result);
+    assert(bluetooth.presentation().status == "Pairing Failed");
+    assert(!bluetooth.devices()[0].paired);
+    assert(fixture.command_log().find("trust ") == std::string::npos);
+    assert(fixture.command_log().find("connect ") == std::string::npos);
+}
+
+void test_bluetooth_link_retry_and_target_isolation()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    auto env = fixture.environment();
+    env.bluetooth_pair_helper = fixture.path("pair-helper");
+    env.bluetooth_dbus_helper = fixture.path("dbus-helper");
+    fixture.write("pair-helper", R"SH(#!/bin/sh
+echo "pair $2" >> "$CM0_TEST_COMMAND_LOG"
+if [ ! -f "$0.attempt" ]; then
+    touch "$0.attempt"
+    echo org.bluez.Error.ConnectionAttemptFailed
+    exit 1
+fi
+)SH", 0700);
+    fixture.write("dbus-helper", R"SH(#!/bin/sh
+[ "$1" = --info ] || exit 1
+printf 'Device %s\n\tPaired: yes\n\tConnected: yes\n' "$2"
+)SH", 0700);
+    SettingsModel model(env);
+    model.refresh_connectivity();
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF Test\n\tPowered: yes\n"));
+    assert(model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:03 TCamS3-Keyboard\tPaired: no\n"
+                                          "Device AA:BB:CC:DD:EE:04 Other\tPaired: no\n"));
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    bluetooth.connect(0);
+    for (const auto expected : {SettingsCommand::bluetooth_pair, SettingsCommand::bluetooth_rediscover,
+                                SettingsCommand::bluetooth_pair, SettingsCommand::bluetooth_verify_pair,
+                                SettingsCommand::bluetooth_trust, SettingsCommand::bluetooth_connect,
+                                SettingsCommand::bluetooth_verify_connection}) {
+        bluetooth.connect(1);
+        assert(runner.active_command() == expected);
+        assert(!settings_command_is_background(expected));
+        bluetooth.command_finished(wait_for_result(runner));
+    }
+    assert(!runner.busy());
+    assert(bluetooth.devices()[0].paired && bluetooth.devices()[0].connected);
+    assert(!bluetooth.devices()[1].paired && !bluetooth.devices()[1].connected);
+    assert(fixture.command_log().find("EE:04") == std::string::npos);
+}
+
+void test_bluetooth_hid_reconnect()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    auto env = fixture.environment();
+    env.bluetooth_dbus_helper = fixture.path("dbus-helper");
+    fixture.write("dbus-helper", R"SH(#!/bin/sh
+echo "$*" >> "$CM0_TEST_COMMAND_LOG"
+[ "$1" = --reconnect ] && [ "$2" = AA:BB:CC:DD:EE:03 ] || exit 1
+state=no
+if [ -f "$0.attempt" ]; then state=yes; else touch "$0.attempt"; fi
+printf 'Device %s\n\tPaired: yes\n\tConnected: %s\n' "$2" "$state"
+)SH", 0700);
+    SettingsModel model(env);
+    model.refresh_connectivity();
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF Test\n\tPowered: yes\n"));
+    assert(model.update_bluetooth_devices(
+        "Device AA:BB:CC:DD:EE:03 TCamS3-Keyboard\tPaired: yes\tConnected: no\tLE-HID: yes\n"
+        "Device AA:BB:CC:DD:EE:04 Other\tPaired: yes\tConnected: no\n"));
+    assert(model.update_bluetooth_devices("[NEW] Device AA:BB:CC:DD:EE:03 TCamS3-Keyboard\n"));
+    assert(model.bluetooth_devices()[0].le_hid && !model.bluetooth_devices()[1].le_hid);
+    assert(model.bluetooth_devices()[0].name == "TCamS3-Keyboard");
+
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    for (const bool ready : {false, true}) {
+        bluetooth.start_continuous_scan();
+        bluetooth.connect(0);
+        assert(runner.active_command() == SettingsCommand::bluetooth_trust);
+        bluetooth.command_finished(wait_for_result(runner));
+        bluetooth.connect(1);
+        assert(runner.active_command() == SettingsCommand::bluetooth_reconnect);
+        assert(bluetooth.presentation().connecting_address == "AA:BB:CC:DD:EE:03");
+        assert(!bluetooth.presentation().control_enabled);
+        assert(!bluetooth.resume_pending_scan());
+        bluetooth.command_finished(wait_for_result(runner));
+        assert(!runner.busy() && bluetooth.presentation().connecting_address.empty());
+        assert(bluetooth.devices()[0].paired && bluetooth.devices()[0].connected == ready);
+        assert(bluetooth.presentation().status == (ready ? "Connected" : "Link Lost"));
+        assert(bluetooth.resume_pending_scan());
+        bluetooth.stop_continuous_scan();
+    }
+    const auto log = fixture.command_log();
+    assert(log.find("--reconnect AA:BB:CC:DD:EE:03") != std::string::npos);
+    assert(log.find("EE:04") == std::string::npos);
+    assert(log.find("pair ") == std::string::npos && log.find("power ") == std::string::npos);
+}
+
+void test_bluetooth_rejection_and_lost_link()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    fixture.write("bluetoothctl", R"SH(#!/bin/sh
+case "$1" in
+    pair) echo org.bluez.Error.AuthenticationRejected; exit 1 ;;
+    connect) echo 'Failed to connect: org.bluez.Error.Failed le-connection-abort-by-local'; exit 1 ;;
+esac
+exit 0
+)SH", 0700);
+    SettingsModel model(fixture.environment());
+    model.refresh_connectivity();
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF Test\n\tPowered: yes\n"));
+    assert(model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:03 TCamS3-Keyboard\tPaired: no\n"));
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    bluetooth.connect(0);
+    bluetooth.command_finished(wait_for_result(runner));
+    assert(!runner.busy() && bluetooth.presentation().status == "Pairing Failed");
+    assert(model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:03 TCamS3-Keyboard\tPaired: yes\n"));
+    bluetooth.start_continuous_scan();
+    bluetooth.connect(0);
+    for (const auto expected : {SettingsCommand::bluetooth_trust, SettingsCommand::bluetooth_connect,
+                                SettingsCommand::bluetooth_rediscover, SettingsCommand::bluetooth_connect}) {
+        assert(runner.active_command() == expected);
+        bluetooth.command_finished(wait_for_result(runner));
+    }
+    assert(!runner.busy() && bluetooth.resume_pending_scan());
+    assert(bluetooth.presentation().status == "Link Lost");
+    assert(bluetooth.devices()[0].paired && !bluetooth.devices()[0].connected);
+    bluetooth.stop_continuous_scan();
 }
 
 void test_bluetooth_scan_event_name_survives_devices_refresh()
@@ -481,6 +834,7 @@ void test_bluetooth_scan_event_name_survives_devices_refresh()
 void test_bluetooth_scan_uses_dbus_helper_when_available()
 {
     SettingsFixture fixture;
+    fixture.export_environment();
     fixture.write("bluetooth-dbus", "#!/bin/sh\n"
                                   "printf '%s\\n' \"$*\" >> \"$CM0_TEST_COMMAND_LOG\"\n"
                                   "printf 'Device AA:BB:CC:DD:EE:09 D-Bus Headset\\n'\n",
@@ -495,15 +849,23 @@ void test_bluetooth_scan_uses_dbus_helper_when_available()
 
     SettingsCommandRunner runner;
     BluetoothViewModel bluetooth(model, runner);
-    bluetooth.scan();
+    bluetooth.start_continuous_scan();
     auto result = wait_for_result(runner);
     assert(result.command == SettingsCommand::bluetooth_scan);
     bluetooth.command_finished(result);
     result = wait_for_result(runner);
     assert(result.command == SettingsCommand::bluetooth_dbus_devices);
     bluetooth.command_finished(result);
-    assert(bluetooth.devices().size() == 1);
+    assert(runner.busy());
+    result = wait_for_result(runner);
+    assert(result.command == SettingsCommand::bluetooth_paired_devices);
+    bluetooth.command_finished(result);
+    assert(bluetooth.devices().size() == 3);
     assert(bluetooth.devices()[0].name == "D-Bus Headset");
+    const auto keyboard = std::find_if(bluetooth.devices().begin(), bluetooth.devices().end(),
+                                       [](const BluetoothDevice &device) { return device.name == "Keyboard"; });
+    assert(keyboard != bluetooth.devices().end() && keyboard->paired);
+    assert(fixture.command_log().find("devices Paired") != std::string::npos);
 }
 
 void test_rfkill_fallback_is_a_single_power_path()
@@ -524,6 +886,71 @@ void test_rfkill_fallback_is_a_single_power_path()
     bluetooth.set_enabled(false);
     assert(!runner.busy());
     assert(read_file(fixture.path("rfkill/rfkill1/soft")) == "1\n");
+}
+
+void test_soft_blocked_bluetooth_power()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    fixture.write("rfkill/rfkill1/soft", "1\n");
+    fixture.write("rfkill/rfkill0/soft", "1\n");
+    fixture.write("bluetooth-powered", "no\n");
+    fixture.write("sbin/rfkill", R"SH(#!/bin/sh
+[ "$*" = 'unblock bluetooth' ] || exit 2
+[ "$LILYGO_TEST_AUTHORIZED_BLUETOOTH" = 1 ] || exit 0
+printf '0\n' > "$CM0_RFKILL_DIR/rfkill1/soft"
+)SH", 0700);
+    fixture.write("bluetoothctl", R"SH(#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$*" in
+  show) if [ "$(cat rfkill/rfkill1/soft)" = 1 ] || [ ! -f registered ]; then
+          echo 'No default controller available'; exit 0
+        fi
+        printf 'Controller AA:BB:CC:DD:EE:FF\nPowered: %s\n' "$(cat "$CM0_TEST_BLUETOOTH_POWER")" ;;
+  'power on') [ "$(cat rfkill/rfkill1/soft)" = 0 ] || exit 1
+              if [ ! -f registered ]; then touch registered; exit 1; fi
+              [ -f fail-power ] || echo yes > "$CM0_TEST_BLUETOOTH_POWER" ;;
+esac
+)SH", 0700);
+    SettingsModel model(fixture.environment());
+    SettingsCommandRunner runner;
+    BluetoothViewModel bluetooth(model, runner);
+    auto drain = [&] {
+        for (unsigned i = 0; runner.busy(); ++i) {
+            assert(i < 20);
+            bluetooth.command_finished(wait_for_result(runner));
+        }
+    };
+    model.refresh_connectivity();
+    assert(bluetooth.sync_controller());
+    drain();
+    assert(bluetooth.presentation().control_enabled && !bluetooth.presentation().enabled);
+    fixture.write("rfkill/rfkill1/hard", "1\n");
+    model.refresh_connectivity();
+    bluetooth.set_enabled(true);
+    assert(!runner.busy() && !bluetooth.presentation().control_enabled);
+    fixture.write("rfkill/rfkill1/hard", "0\n");
+    model.refresh_connectivity();
+
+    fixture.write("bluetooth-sudo-denied", "");
+    bluetooth.set_enabled(true);
+    drain();
+    assert(bluetooth.presentation().status == "Cannot Unblock Bluetooth" && !bluetooth.presentation().enabled);
+    assert(!std::filesystem::exists(fixture.path("registered")));
+    std::filesystem::remove(fixture.path("bluetooth-sudo-denied"));
+    fixture.write("fail-power", "");
+    bluetooth.set_enabled(true);
+    drain();
+    assert(!bluetooth.presentation().enabled && bluetooth.presentation().status == "Cannot Change Bluetooth Power");
+    std::filesystem::remove(fixture.path("fail-power"));
+    std::filesystem::remove(fixture.path("registered"));
+    fixture.write("rfkill/rfkill1/soft", "1\n");
+    model.refresh_connectivity();
+    bluetooth.set_enabled(true);
+    drain();
+    assert(bluetooth.presentation().enabled && model.bluetooth_uses_service_backend());
+    assert(read_file(fixture.bluetooth_power_path()) == "yes\n");
+    assert(read_file(fixture.path("rfkill/rfkill0/soft")) == "1\n");
 }
 
 void test_settings_view_model_dispatches_results()
@@ -571,7 +998,7 @@ void test_bluetooth_sync_honors_deferred_scan_and_rfkill_fallback()
         view_model.refresh();
         drain_commands(view_model);
         assert(view_model.bluetooth().presentation().available);
-        assert(view_model.bluetooth().presentation().enabled);
+        assert(!view_model.bluetooth().presentation().enabled);
         assert(view_model.bluetooth().presentation().control_enabled);
 
         view_model.bluetooth().set_enabled(false);
@@ -610,6 +1037,30 @@ void test_bluetooth_sync_honors_deferred_scan_and_rfkill_fallback()
     }
 }
 
+void test_bluetooth_scan_prefers_alias_over_address_name()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    fixture.write("bluetooth-devices-output", "Device AA:BB:CC:DD:EE:01\n");
+    fixture.write("bluetoothctl", R"SH(#!/bin/sh
+case "$*" in
+  show) printf 'Controller AA:BB:CC:DD:EE:FF LILYGO [default]\n\tPowered: yes\n' ;;
+  *'scan on'*) ;;
+  devices) cat "$CM0_TEST_BLUETOOTH_DEVICES_OUTPUT" ;;
+  *'info AA:BB:CC:DD:EE:01'*) printf 'Device AA:BB:CC:DD:EE:01\n\tName: AA:BB:CC:DD:EE:01\n\tAlias: Office Headset\n' ;;
+esac
+)SH", 0700);
+
+    SettingsViewModel view_model(fixture.environment());
+    view_model.refresh();
+    drain_commands(view_model);
+    view_model.bluetooth().scan();
+    drain_commands(view_model);
+
+    assert(view_model.bluetooth().devices().size() == 1);
+    assert(view_model.bluetooth().devices()[0].name == "Office Headset");
+}
+
 void test_bluetooth_scan_resolves_missing_device_names()
 {
     SettingsFixture fixture;
@@ -639,6 +1090,9 @@ void test_periodic_quiet_sync_tracks_external_changes()
     view_model.refresh();
     drain_commands(view_model);
     assert(view_model.home().presentation().wifi == "CM0 Lab");
+    assert(view_model.ethernet().presentation().gateway == "192.168.8.1");
+    assert(view_model.ethernet().presentation().dns == "192.168.8.1");
+    assert(view_model.ethernet().presentation().configuration_status.empty());
     const auto initial_generation = view_model.wifi().presentation().list_generation;
 
     fixture.write("wifi-output", "*:Roamed Network:76:WPA2\n:Guest:60:--\n");
@@ -652,6 +1106,9 @@ void test_periodic_quiet_sync_tracks_external_changes()
     view_model.refresh();
     drain_commands(view_model);
     assert(view_model.wifi().presentation().list_generation == stable_generation);
+    assert(view_model.ethernet().presentation().gateway == "192.168.8.1");
+    assert(view_model.ethernet().presentation().dns == "192.168.8.1");
+    assert(view_model.ethernet().presentation().configuration_status.empty());
 
     fixture.write("net/wlan0/carrier", "0\n");
     fixture.write("net/wlan0/operstate", "down\n");
@@ -1172,14 +1629,24 @@ int main()
         test_ethernet_manual_configuration_and_validation();
         test_ethernet_manual_configuration_reports_apply_failure();
         test_wifi_commands_and_publication();
+        test_wifi_power_uses_restricted_sudo_policy();
         test_known_wifi_details_and_forget_races();
         test_ethernet_save_preempts_wifi_background();
         test_bluetooth_commands_and_publication();
+        test_bluetooth_power_can_interrupt_search();
+        test_bluetooth_device_management();
+        test_bluetooth_management_failures();
+        test_bluetooth_pair_requires_verified_bond();
+        test_bluetooth_link_retry_and_target_isolation();
+        test_bluetooth_hid_reconnect();
+        test_bluetooth_rejection_and_lost_link();
         test_bluetooth_scan_event_name_survives_devices_refresh();
         test_bluetooth_scan_uses_dbus_helper_when_available();
         test_rfkill_fallback_is_a_single_power_path();
+        test_soft_blocked_bluetooth_power();
         test_settings_view_model_dispatches_results();
         test_bluetooth_sync_honors_deferred_scan_and_rfkill_fallback();
+        test_bluetooth_scan_prefers_alias_over_address_name();
         test_bluetooth_scan_resolves_missing_device_names();
         test_periodic_quiet_sync_tracks_external_changes();
         test_wifi_scan_refreshes_carrier_and_preserves_cache_on_failure();

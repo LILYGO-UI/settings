@@ -24,6 +24,17 @@ lv_obj_t *KeyboardView::create(lv_obj_t *parent)
     auto header = components::create_detail_header(root_, "Keyboard", "settings_keyboard_back");
     lv_obj_set_style_max_width(header.root, 680, 0);
 
+    auto row = components::create_toggle_row(root_, "Chinese Pinyin", "settings_keyboard_pinyin_row",
+                                              "settings_keyboard_pinyin_switch");
+    lv_obj_set_style_max_width(row.root, 680, 0);
+    lv_label_set_long_mode(row.title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(row.title, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_height(row.title, LV_COORD_MAX, 0);
+    pinyin_ = row.control;
+    lv_obj_add_event_cb(pinyin_, pinyin_changed, LV_EVENT_VALUE_CHANGED, this);
+    input_status_ = components::create_label(root_, "", 18, components::theme::section_label, "settings_keyboard_input_status");
+    lv_obj_set_style_max_width(input_status_, 680, 0);
+
     lv_obj_t *card = components::create_surface(root_, "settings_keyboard_card");
     lv_obj_set_style_max_width(card, 680, 0);
     lv_obj_set_style_pad_all(card, 24, 0);
@@ -78,7 +89,13 @@ lv_obj_t *KeyboardView::create(lv_obj_t *parent)
 void KeyboardView::destroy() noexcept
 {
     if (root_ && lv_obj_is_valid(root_)) lv_obj_delete(root_);
-    root_ = slider_ = value_ = status_ = nullptr;
+    root_ = slider_ = value_ = status_ = pinyin_ = input_status_ = nullptr;
+}
+
+void KeyboardView::pinyin_changed(lv_event_t *event)
+{
+    auto *self = static_cast<KeyboardView *>(lv_event_get_user_data(event));
+    self->view_model_.set_pinyin(lv_obj_has_state(self->pinyin_, LV_STATE_CHECKED));
 }
 
 void KeyboardView::strength_changed(lv_event_t *event)
@@ -100,6 +117,8 @@ void KeyboardView::presentation_changed(lv_observer_t *observer, lv_subject_t *)
 void KeyboardView::render() noexcept
 {
     const auto &state = view_model_.presentation();
+    components::set_switch(pinyin_, state.pinyin_selected, state.pinyin_available);
+    components::set_text(input_status_, state.input_status.c_str());
     components::set_text(value_, state.value.c_str());
     components::set_text(status_, state.status.c_str());
     lv_obj_set_state(slider_, LV_STATE_DISABLED, !state.enabled);

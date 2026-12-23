@@ -6,6 +6,8 @@
 #include <cm0/input.h>
 #include <cm0/typography.h>
 
+#include <algorithm>
+#include <cstring>
 #include <string>
 
 namespace lilygo::settings {
@@ -238,7 +240,7 @@ void EthernetView::config_field_clicked(lv_event_t *event)
     if (!self) return;
     lv_obj_t *field = lv_event_get_target_obj(event);
     if (lv_event_get_code(event) == LV_EVENT_VALUE_CHANGED) {
-        self->inputs_dirty_ = true;
+        if (!self->updating_controls_) self->inputs_dirty_ = true;
         return;
     }
     if (lv_event_get_code(event) == LV_EVENT_CLICKED && self->config_keyboard_) {
@@ -284,15 +286,18 @@ void EthernetView::set_configuration_inputs_from_presentation()
     mode_manual_ = !state.ipv4_dhcp;
     updating_controls_ = true;
     if (config_mode_) lv_dropdown_set_selected(config_mode_, mode_manual_ ? 1 : 0);
-    updating_controls_ = false;
     const auto set_input = [](lv_obj_t *input, const std::string &value) {
         if (!input) return;
-        lv_textarea_set_text(input, value == "--" ? "" : value.c_str());
+        const char *next = value == "--" ? "" : value.c_str();
+        const char *current = lv_textarea_get_text(input);
+        if (current && std::strcmp(current, next) == 0) return;
+        lv_textarea_set_text(input, next);
     };
     set_input(config_ip_, state.ipv4);
     set_input(config_subnet_, state.subnet);
     set_input(config_gateway_, state.gateway);
     set_input(config_dns_, state.dns);
+    updating_controls_ = false;
     inputs_initialized_ = true;
     inputs_dirty_ = false;
 }
@@ -343,6 +348,9 @@ void EthernetView::update_configuration_controls() noexcept
 
 void EthernetView::render() noexcept
 {
+    const bool preserve_scroll = root_ && lv_obj_is_valid(root_) && !lv_obj_has_flag(root_, LV_OBJ_FLAG_HIDDEN);
+    const std::int32_t previous_scroll_y = preserve_scroll ? lv_obj_get_scroll_y(root_) : 0;
+    const bool was_at_bottom = preserve_scroll && previous_scroll_y > 0 && lv_obj_get_scroll_bottom(root_) == 0;
     const auto &state = view_model_.presentation();
     components::set_text(status_, state.status.c_str());
     components::set_text(interface_, state.interface_name.c_str());
@@ -358,17 +366,27 @@ void EthernetView::render() noexcept
                                   (state.configuration_status == "Ethernet Settings Saved" || !inputs_dirty_)))
         set_configuration_inputs_from_presentation();
     update_configuration_controls();
-    if (config_status_) {
-        lv_label_set_text(config_status_, state.configuration_status.c_str());
-        lv_obj_set_flag(config_status_, LV_OBJ_FLAG_HIDDEN, state.configuration_status.empty());
-    }
-    if (configuration_status_label_) {
-        lv_label_set_text(configuration_status_label_, state.configuration_status.c_str());
-        lv_obj_set_flag(configuration_status_label_, LV_OBJ_FLAG_HIDDEN, state.configuration_status.empty());
-    }
+    const auto set_status = [&state](lv_obj_t *label) {
+        if (!label) return;
+        const char *next = state.configuration_status.c_str();
+        const char *current = lv_label_get_text(label);
+        if (!current || std::strcmp(current, next) != 0) lv_label_set_text(label, next);
+        const bool hidden = state.configuration_status.empty();
+        if (lv_obj_has_flag(label, LV_OBJ_FLAG_HIDDEN) != hidden)
+            lv_obj_set_flag(label, LV_OBJ_FLAG_HIDDEN, hidden);
+    };
+    set_status(config_status_);
+    set_status(configuration_status_label_);
     if (state.configuration_status == "Ethernet Settings Saved" && config_keyboard_) {
-        lv_obj_add_flag(config_keyboard_, LV_OBJ_FLAG_HIDDEN);
+        if (!lv_obj_has_flag(config_keyboard_, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_add_flag(config_keyboard_, LV_OBJ_FLAG_HIDDEN);
         active_input_ = nullptr;
+    }
+    if (preserve_scroll) {
+        lv_obj_update_layout(root_);
+        const std::int32_t max_scroll = lv_obj_get_scroll_y(root_) + lv_obj_get_scroll_bottom(root_);
+        const std::int32_t target_scroll = was_at_bottom ? max_scroll : std::min(previous_scroll_y, max_scroll);
+        if (lv_obj_get_scroll_y(root_) != target_scroll) lv_obj_scroll_to_y(root_, target_scroll, LV_ANIM_OFF);
     }
 }
 

@@ -50,7 +50,8 @@ bool same_bluetooth_devices(const std::vector<BluetoothDevice> &left, const std:
     if (left.size() != right.size()) return false;
     for (std::size_t index = 0; index < left.size(); ++index) {
         if (left[index].address != right[index].address || left[index].name != right[index].name ||
-            left[index].paired != right[index].paired)
+            left[index].paired != right[index].paired || left[index].connected != right[index].connected ||
+            left[index].le_hid != right[index].le_hid)
             return false;
     }
     return true;
@@ -121,6 +122,7 @@ SettingsEnvironment SettingsEnvironment::from_process_environment()
         environment_value("CM0_STORAGE_PATH", "/"),
         environment_value("CM0_NMCLI", "/usr/bin/nmcli"),
         environment_value("CM0_BLUETOOTHCTL", "bluetoothctl"),
+        environment_value("LILYGO_UI_BLUETOOTH_PAIR_HELPER", "/usr/libexec/lilygo-ui-settings-bluetooth-pair"),
         environment_value("LILYGO_UI_SUDO", "/usr/bin/sudo"),
         environment_value("LILYGO_UI_BLUETOOTH_DBUS_HELPER", "/usr/libexec/lilygo-ui-settings-bluetooth"),
     };
@@ -197,23 +199,16 @@ void SettingsModel::recompute_connectivity() noexcept
     wifi_control_enabled_ =
         wifi_available_ && !wifi_radio_.hardware_blocked && (nmcli_available_ || wifi_radio_.available);
 
-    if (bluetoothctl_available_ && bluetooth_service_checked_ && bluetooth_service_available_) {
-        bluetooth_available_ = bluetooth_controller_known_ && bluetooth_controller_available_;
-        bluetooth_on_        = bluetooth_override_valid_ ? bluetooth_override_ : bluetooth_controller_powered_;
-        bluetooth_on_        = bluetooth_available_ && bluetooth_on_ && !bluetooth_radio_.hardware_blocked &&
-                        (!bluetooth_radio_.available || bluetooth_radio_.enabled);
-        bluetooth_control_enabled_ =
-            bluetooth_available_ && !bluetooth_radio_.hardware_blocked && bluetooth_service_reachable_;
-    } else if (!bluetoothctl_available_ || (bluetooth_service_checked_ && !bluetooth_service_available_)) {
-        bluetooth_available_       = bluetooth_radio_.available;
-        bluetooth_on_              = bluetooth_override_valid_ ? bluetooth_override_ : bluetooth_radio_.enabled;
-        bluetooth_on_              = bluetooth_available_ && bluetooth_on_ && !bluetooth_radio_.hardware_blocked;
-        bluetooth_control_enabled_ = bluetooth_available_ && !bluetooth_radio_.hardware_blocked;
-    } else {
-        bluetooth_available_       = bluetooth_radio_.available;
-        bluetooth_on_              = false;
-        bluetooth_control_enabled_ = false;
-    }
+    const bool controller = bluetoothctl_available_ && bluetooth_service_available_ && bluetooth_controller_available_;
+    const bool soft_blocked = bluetooth_radio_.available && !bluetooth_radio_.enabled &&
+                              !bluetooth_radio_.hardware_blocked;
+    bluetooth_available_ = controller || bluetooth_radio_.available;
+    bluetooth_on_ = bluetoothctl_available_ ? controller && bluetooth_controller_powered_ : bluetooth_radio_.enabled;
+    bluetooth_on_ = bluetooth_on_ && !bluetooth_radio_.hardware_blocked && !soft_blocked;
+    // A blocked adapter can disappear from BlueZ while its rfkill switch remains in sysfs.
+    bluetooth_control_enabled_ = bluetooth_available_ && !bluetooth_radio_.hardware_blocked &&
+                                 (!bluetoothctl_available_ || bluetooth_service_reachable_ || soft_blocked ||
+                                  (bluetooth_service_checked_ && !bluetooth_service_available_));
 
     clear_stale_wifi_connection();
     if (!bluetooth_on_) clear_bluetooth_devices();
@@ -288,23 +283,6 @@ void SettingsModel::complete_wifi_power_change(bool success) noexcept
     recompute_connectivity();
 }
 
-void SettingsModel::begin_bluetooth_power_change(bool enabled) noexcept
-{
-    bluetooth_previous_power_  = bluetooth_on_;
-    bluetooth_requested_power_ = enabled;
-    bluetooth_override_valid_  = true;
-    bluetooth_override_        = enabled;
-    recompute_connectivity();
-}
-
-void SettingsModel::complete_bluetooth_power_change(bool success) noexcept
-{
-    if (success && bluetooth_controller_available_) bluetooth_controller_powered_ = bluetooth_requested_power_;
-    bluetooth_override_       = success ? bluetooth_requested_power_ : bluetooth_previous_power_;
-    bluetooth_override_valid_ = false;
-    recompute_connectivity();
-}
-
 bool SettingsModel::update_network_manager_wifi_radio(std::string_view output)
 {
     const std::string value = normalized_value(output);
@@ -348,29 +326,43 @@ bool SettingsModel::update_bluetooth_devices(std::string_view output)
     const std::string text(output);
     if (platform::settings_bluetooth_parse_devices(text.c_str(), &parsed) != platform::SETTINGS_BACKEND_OK)
         return false;
+
     std::vector<BluetoothDevice> devices;
-    devices.reserve(parsed.count);
+    devices.reserve(parsed.count + bluetooth_devices_.size());
     for (std::size_t index = 0; index < parsed.count; ++index) {
-        std::string name = parsed.items[index].name;
-        if (!bluetooth_name_is_usable(name, parsed.items[index].address)) {
-            name.clear();
-            const auto cached = std::find_if(bluetooth_devices_.begin(), bluetooth_devices_.end(),
-                                             [&parsed, index](const BluetoothDevice &device) {
-                                                 return same_bluetooth_address(device.address, parsed.items[index].address) &&
-                                                        bluetooth_name_is_usable(device.name, device.address);
-                                             });
-            if (cached != bluetooth_devices_.end()) name = cached->name;
-        }
-        bool paired = parsed.items[index].paired;
-        if (!parsed.items[index].paired_known) {
-            const auto cached = std::find_if(bluetooth_devices_.begin(), bluetooth_devices_.end(),
-                                             [&parsed, index](const BluetoothDevice &device) {
-                                                 return same_bluetooth_address(device.address, parsed.items[index].address);
-                                             });
-            if (cached != bluetooth_devices_.end()) paired = cached->paired;
-        }
-        devices.push_back({parsed.items[index].address, std::move(name), paired});
+        const auto &item = parsed.items[index];
+        const auto cached = std::find_if(bluetooth_devices_.begin(), bluetooth_devices_.end(),
+                                         [&item](const BluetoothDevice &device) {
+                                             return same_bluetooth_address(device.address, item.address);
+                                         });
+        std::string name = item.name;
+        if (!bluetooth_name_is_usable(name, item.address) && cached != bluetooth_devices_.end() &&
+            bluetooth_name_is_usable(cached->name, cached->address))
+            name = cached->name;
+
+        // Discovery output is incomplete and can briefly report Paired: no
+        // while BlueZ is rebuilding a device object. Once Settings knows a
+        // device is paired, do not let a transient discovery result remove it
+        // from MY DEVICES. Only a confirmed removal clears the cached bond.
+        const bool paired = item.paired || (cached != bluetooth_devices_.end() && cached->paired);
+        const bool connected = item.connected_known
+                                   ? item.connected
+                                   : (cached != bluetooth_devices_.end() && cached->connected);
+        // Discovery events and bluetoothctl's paired list omit service UUIDs.
+        const bool le_hid = item.le_hid || (cached != bluetooth_devices_.end() && cached->le_hid);
+        devices.push_back({item.address, std::move(name), paired, connected, le_hid});
     }
+
+    // `scan on` / helper output may omit bonded devices that are not currently
+    // advertising. Keep known paired devices visible between scans.
+    for (const auto &current : bluetooth_devices_) {
+        if (!current.paired) continue;
+        const auto found = std::find_if(devices.begin(), devices.end(), [&current](const BluetoothDevice &device) {
+            return same_bluetooth_address(device.address, current.address);
+        });
+        if (found == devices.end()) devices.push_back(current);
+    }
+
     if (!same_bluetooth_devices(bluetooth_devices_, devices)) {
         bluetooth_devices_ = std::move(devices);
         ++bluetooth_device_generation_;
@@ -395,7 +387,7 @@ bool SettingsModel::update_bluetooth_paired_devices(std::string_view output)
         if (current == bluetooth_devices_.end()) {
             std::string name = item.name;
             if (!bluetooth_name_is_usable(name, item.address)) name.clear();
-            bluetooth_devices_.push_back({item.address, std::move(name), true});
+            bluetooth_devices_.push_back({item.address, std::move(name), true, item.connected});
             changed = true;
             continue;
         }
@@ -407,8 +399,46 @@ bool SettingsModel::update_bluetooth_paired_devices(std::string_view output)
             current->name = item.name;
             changed        = true;
         }
+        if (item.connected_known && current->connected != item.connected) {
+            current->connected = item.connected;
+            changed            = true;
+        }
     }
     if (changed) ++bluetooth_device_generation_;
+    return true;
+}
+
+const BluetoothDevice *SettingsModel::bluetooth_device(std::string_view address) const noexcept
+{
+    if (address.empty()) return nullptr;
+    const auto it = std::find_if(bluetooth_devices_.begin(), bluetooth_devices_.end(),
+                                 [&](const auto &device) { return same_bluetooth_address(device.address, address); });
+    return it == bluetooth_devices_.end() ? nullptr : &*it;
+}
+
+bool SettingsModel::confirm_bluetooth_removal(std::string_view address, std::string_view paired_devices)
+{
+    // Check every line of the post-remove 'devices Paired' reply, even beyond
+    // the display list's capacity. An empty list is valid, an error is not.
+    while (!paired_devices.empty()) {
+        const auto end  = paired_devices.find('\n');
+        const auto line = paired_devices.substr(0, end);
+        if (line.find_first_not_of(" \t\r") != std::string_view::npos) {
+            platform::settings_bluetooth_device_list_t parsed{};
+            if (platform::settings_bluetooth_parse_devices(std::string(line).c_str(), &parsed) !=
+                    platform::SETTINGS_BACKEND_OK ||
+                same_bluetooth_address(parsed.items[0].address, address))
+                return false;
+        }
+        if (end == std::string_view::npos) break;
+        paired_devices.remove_prefix(end + 1);
+    }
+    const auto it = std::find_if(bluetooth_devices_.begin(), bluetooth_devices_.end(),
+                                 [&](const auto &device) { return same_bluetooth_address(device.address, address); });
+    if (it != bluetooth_devices_.end()) {
+        bluetooth_devices_.erase(it);
+        ++bluetooth_device_generation_;
+    }
     return true;
 }
 
@@ -425,30 +455,41 @@ bool SettingsModel::mark_bluetooth_device_paired(std::string_view address)
     return false;
 }
 
-bool SettingsModel::update_bluetooth_device_name(std::string_view address, std::string_view output)
+bool SettingsModel::update_bluetooth_device_info(std::string_view address, std::string_view output,
+                                                 bool require_link_state)
 {
     platform::settings_bluetooth_device_t parsed{};
     const std::string text(output);
     if (platform::settings_bluetooth_parse_info(text.c_str(), &parsed) != platform::SETTINGS_BACKEND_OK)
         return false;
     if (!same_bluetooth_address(parsed.address, address)) return false;
+    if (require_link_state && (!parsed.paired_known || !parsed.connected_known)) return false;
     for (auto &device : bluetooth_devices_) {
-        if (same_bluetooth_address(device.address, parsed.address)) {
-            bool changed = false;
-            if (device.name != parsed.name) {
-                device.name = parsed.name;
-                changed     = true;
-            }
-            if (parsed.paired_known && device.paired != parsed.paired) {
-                device.paired = parsed.paired;
-                changed       = true;
-            }
-            if (changed) ++bluetooth_device_generation_;
-            return true;
+        if (!same_bluetooth_address(device.address, parsed.address)) continue;
+        bool changed = false;
+        if (bluetooth_name_is_usable(parsed.name, parsed.address) && device.name != parsed.name) {
+            device.name = parsed.name;
+            changed     = true;
         }
+        if (parsed.paired_known && device.paired != parsed.paired) {
+            device.paired = parsed.paired;
+            changed       = true;
+        }
+        if (parsed.connected_known && device.connected != parsed.connected) {
+            device.connected = parsed.connected;
+            changed           = true;
+        }
+        if (changed) ++bluetooth_device_generation_;
+        return true;
     }
     return false;
 }
+
+bool SettingsModel::update_bluetooth_device_name(std::string_view address, std::string_view output)
+{
+    return update_bluetooth_device_info(address, output);
+}
+
 
 bool SettingsModel::update_bluetooth_controller(std::string_view output)
 {
@@ -459,10 +500,8 @@ bool SettingsModel::update_bluetooth_controller(std::string_view output)
     bluetooth_service_checked_      = true;
     bluetooth_service_available_    = true;
     bluetooth_service_reachable_    = true;
-    bluetooth_controller_known_     = true;
     bluetooth_controller_available_ = controller.available;
     bluetooth_controller_powered_   = controller.powered;
-    bluetooth_override_valid_       = false;
     recompute_connectivity();
     return true;
 }
@@ -472,10 +511,8 @@ void SettingsModel::mark_bluetooth_controller_unavailable() noexcept
     bluetooth_service_checked_      = true;
     bluetooth_service_available_    = true;
     bluetooth_service_reachable_    = true;
-    bluetooth_controller_known_     = true;
     bluetooth_controller_available_ = false;
     bluetooth_controller_powered_   = false;
-    bluetooth_override_valid_       = false;
     recompute_connectivity();
 }
 
@@ -484,10 +521,8 @@ void SettingsModel::mark_bluetooth_service_unavailable() noexcept
     bluetooth_service_checked_      = true;
     bluetooth_service_available_    = false;
     bluetooth_service_reachable_    = false;
-    bluetooth_controller_known_     = false;
     bluetooth_controller_available_ = false;
     bluetooth_controller_powered_   = false;
-    bluetooth_override_valid_       = false;
     clear_bluetooth_devices();
     recompute_connectivity();
 }
@@ -521,6 +556,15 @@ void SettingsModel::clear_bluetooth_devices() noexcept
     ++bluetooth_device_generation_;
 }
 
+void SettingsModel::clear_bluetooth_discovered_devices() noexcept
+{
+    const auto new_end = std::remove_if(bluetooth_devices_.begin(), bluetooth_devices_.end(),
+                                        [](const BluetoothDevice &device) { return !device.paired; });
+    if (new_end == bluetooth_devices_.end()) return;
+    bluetooth_devices_.erase(new_end, bluetooth_devices_.end());
+    ++bluetooth_device_generation_;
+}
+
 const SettingsEnvironment &SettingsModel::environment() const noexcept
 {
     return environment_;
@@ -548,6 +592,10 @@ bool SettingsModel::wifi_on() const noexcept
 bool SettingsModel::bluetooth_on() const noexcept
 {
     return bluetooth_on_;
+}
+bool SettingsModel::bluetooth_controller_powered() const noexcept
+{
+    return bluetooth_controller_powered_;
 }
 bool SettingsModel::wifi_control_enabled() const noexcept
 {

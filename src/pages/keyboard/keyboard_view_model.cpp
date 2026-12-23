@@ -10,7 +10,14 @@ KeyboardViewModel::KeyboardViewModel(KeyboardEnvironment environment) : model_(s
 
 void KeyboardViewModel::refresh()
 {
+    input_failed_ = false;
     model_.refresh();
+    publish();
+}
+
+void KeyboardViewModel::set_pinyin(bool selected)
+{
+    input_failed_ = !model_.set_pinyin(selected);
     publish();
 }
 
@@ -22,6 +29,16 @@ void KeyboardViewModel::set_strength(int percent)
 
 void KeyboardViewModel::publish()
 {
+    presentation_.pinyin_available = model_.pinyin_available();
+    presentation_.pinyin_selected = model_.pinyin_available() && model_.pinyin_selected();
+    if (!model_.pinyin_available())
+        presentation_.input_status = "Install lilygo-ui-pinyin to use Pinyin input.";
+    else if (input_failed_)
+        presentation_.input_status = "Could not save the input method. Check your configuration directory.";
+    else if (model_.pinyin_selected())
+        presentation_.input_status = "Pinyin is the default. Tap Shift or the language button to switch.";
+    else
+        presentation_.input_status = "English is the default. Tap Shift or the language button to switch.";
     const auto availability = model_.availability();
     presentation_.enabled   = availability == KeyboardAvailability::ready;
     presentation_.strength  = model_.strength();

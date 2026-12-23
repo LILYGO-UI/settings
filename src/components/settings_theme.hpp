@@ -25,6 +25,7 @@ inline constexpr SemanticColor pressed_background{0xe3e3e8, opaque};
 inline constexpr SemanticColor muted_text{0x8e8e93, opaque};
 inline constexpr SemanticColor section_label{0x6e6e73, opaque};
 inline constexpr SemanticColor accent{0x007aff, opaque};
+inline constexpr SemanticColor destructive_action{0xc8322b, opaque};
 inline constexpr SemanticColor success{0x2cc65b, opaque};
 inline constexpr SemanticColor control_track{0xdedfe4, opaque};
 inline constexpr SemanticColor modal_scrim{0x000000, 255 * 45 / 100};

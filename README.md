@@ -5,7 +5,7 @@
 LILYGO UI Settings is the system Settings application for LILYGO UI devices.
 Built with C++17, [LILYGO UI AppKit](https://github.com/LILYGO-UI/cm0-appkit),
 and LVGL 9.5, it configures networking, cellular radio and SIM status,
-Bluetooth, battery and charging limits, keyboard vibration, SSH remote login,
+Bluetooth, battery and charging limits, keyboard vibration, offline Pinyin input, SSH remote login,
 serial console settings, and device information.
 
 The project provides a CM0 ARM64 Linux build and an SDL2 desktop simulator. It
@@ -35,17 +35,17 @@ while the platform SDK is consumed through `find_package(LilyGoUI CONFIG REQUIRE
   hardware details; and forget a profile after confirmation.
 - **Ethernet:** choose DHCP or manual IPv4 settings, edit DNS in either mode,
   validate values locally, and apply the selected NetworkManager connection.
-- **Bluetooth:** control the radio, discover devices through BlueZ, and connect
-  or disconnect devices while retaining MAC address identification.
+- **Bluetooth:** discover and pair devices, disconnect without losing the pairing,
+  or forget a device after confirmation. Each device shows its MAC address.
 - **Cellular:** control LTE on a Nordic nRF9151 Serial LTE Modem and inspect SIM,
   registration, operator, technology, signal, and optional data counters.
 - **Battery and charging:** read BQ27220 fuel-gauge telemetry, calibrate design
   and full-charge capacities when supported, and adjust BQ25890 current limits.
 - **General and sharing:** manage SSH Remote Login and the serial console, with
   explicit restart-now or restart-later handling for serial-console changes.
-- **Keyboard and device information:** configure keyboard vibration, support
-  physical-keyboard focus navigation, and show OS, device, memory, kernel, and
-  filesystem information from About.
+- **Keyboard and device information:** choose the default input language and configure vibration. With
+  `lilygo-ui-pinyin` installed, tap Shift, press Ctrl+Space or tap 中 / EN in a compatible app to switch as you type. Settings supports
+  physical-keyboard focus navigation. About displays OS, device, memory, kernel, and filesystem information.
 
 Optional hardware and services are reported as unavailable instead of preventing
 the rest of Settings from opening. Administrator changes use the narrow policies
@@ -210,14 +210,14 @@ cpack --config build/cm0-cross/CPackConfig.cmake -B dist
 The Debian package is written as
 `dist/lilygo-ui-settings_<version>_arm64.deb`. It installs the executable,
 Launcher manifest and icon, desktop and AppStream metadata, BlueZ and power
-helpers, Wi-Fi/Ethernet/SSH/serial/power sudoers policies, and AppKit font
+helpers, Bluetooth/Wi-Fi/Ethernet/SSH/serial/power sudoers policies, and AppKit font
 license notices. The stable package and executable name is
 `lilygo-ui-settings`; the application ID is `cc.lilygo.ui.Settings`.
 
 The main files are installed at `/usr/bin/lilygo-ui-settings`,
 `/usr/share/launcher/apps/cc.lilygo.ui.Settings.json`,
 `/usr/share/icons/hicolor/128x128/apps/cc.lilygo.ui.Settings.png`, and
-`/usr/libexec/lilygo-ui-settings-{bluetooth,power}`. Sudoers policies are
+`/usr/libexec/lilygo-ui-settings-{bluetooth,bluetooth-pair,power}`. Sudoers policies are
 installed under `/etc/sudoers.d/`.
 
 The package depends on `lilygo-ui-appkit-dev >= 0.1.0` and the target's DRM,
@@ -285,8 +285,22 @@ boundaries so optional hardware can fail independently:
 - NetworkManager and `/sys/class/net` provide Wi-Fi and Ethernet state. Writes
   use fixed, package-installed `sudo -n` policies; passwords are never stored or
   passed in process arguments.
-- rfkill, `bluetoothctl`, and the packaged BlueZ D-Bus helper provide Bluetooth
-  radio and device state.
+- When Bluetooth is soft-blocked, switching it on runs `/usr/sbin/rfkill unblock bluetooth`.
+  The app can retry that exact operation with `sudo -n` for existing device administrators.
+  It waits for BlueZ to report `Powered: yes` before starting discovery.
+- Selecting a new device registers a temporary BlueZ agent for Just Works pairing.
+  Settings verifies pairing before trusting and connecting the device. It rescans
+  and retries once on transient link failures. Paired devices stay in MY DEVICES.
+- Tap **ⓘ** next to a device in **MY DEVICES**, or tap a connected device's name.
+  **Disconnect** keeps it paired. Tap **Connect** or the offline device's name to
+  reconnect. **Forget This Device** asks for confirmation. **Forget Device** removes
+  the pairing. If the device is still discoverable, it may return under **OTHER DEVICES**.
+- Tap a disconnected BLE HID keyboard in MY DEVICES to reconnect. Its row shows
+  Reconnecting... while Settings looks for the selected keyboard and waits for
+  BlueZ to confirm an active link and resolved services. If the first request
+  stalls while the keyboard stays offline, Settings cancels it and retries once.
+  This preserves the bond and keeps Bluetooth on. If the keyboard disconnects
+  outside Settings too, check the antenna and the keyboard's timeout logs.
 - The cellular page talks directly to the nRF9151 SLM over 115200 8N1 serial and
   does not use NetworkManager, ModemManager, or sudo.
 - `/sys/class/power_supply` exposes BQ27220 and BQ25890 telemetry. Capacity

@@ -23,10 +23,12 @@ struct SettingsEnvironment {
     std::string storage_path;
     std::string nmcli;
     std::string bluetoothctl;
+    std::string bluetooth_pair_helper;
     // Optional privilege helper used for NetworkManager profile writes.  Test
     // environments may leave this empty to run their command shim directly.
     std::string sudo;
     std::string bluetooth_dbus_helper;
+    std::string rfkill = "/usr/sbin/rfkill";
 
     static SettingsEnvironment from_process_environment();
 };
@@ -59,6 +61,8 @@ struct BluetoothDevice {
     std::string address;
     std::string name;
     bool paired = false;
+    bool connected = false;
+    bool le_hid = false;
 };
 
 struct AboutState {
@@ -86,15 +90,17 @@ public:
     [[nodiscard]] bool set_bluetooth_radio_enabled(bool enabled) const;
     void begin_wifi_power_change(bool enabled) noexcept;
     void complete_wifi_power_change(bool success) noexcept;
-    void begin_bluetooth_power_change(bool enabled) noexcept;
-    void complete_bluetooth_power_change(bool success) noexcept;
 
     [[nodiscard]] bool update_network_manager_wifi_radio(std::string_view output);
     void mark_network_manager_wifi_radio_refresh_failed() noexcept;
     [[nodiscard]] bool update_wifi_networks(std::string_view output);
     [[nodiscard]] bool update_bluetooth_devices(std::string_view output);
     [[nodiscard]] bool update_bluetooth_paired_devices(std::string_view output);
+    [[nodiscard]] const BluetoothDevice *bluetooth_device(std::string_view address) const noexcept;
+    [[nodiscard]] bool confirm_bluetooth_removal(std::string_view address, std::string_view paired_devices);
     [[nodiscard]] bool mark_bluetooth_device_paired(std::string_view address);
+    [[nodiscard]] bool update_bluetooth_device_info(std::string_view address, std::string_view output,
+                                                    bool require_link_state = false);
     [[nodiscard]] bool update_bluetooth_device_name(std::string_view address, std::string_view output);
     [[nodiscard]] bool update_bluetooth_controller(std::string_view output);
     void mark_bluetooth_controller_unavailable() noexcept;
@@ -103,6 +109,7 @@ public:
     void clear_wifi_connection() noexcept;
     void clear_wifi_networks() noexcept;
     void clear_bluetooth_devices() noexcept;
+    void clear_bluetooth_discovered_devices() noexcept;
 
     [[nodiscard]] const SettingsEnvironment &environment() const noexcept;
     [[nodiscard]] const RadioState &wifi_radio() const noexcept;
@@ -111,6 +118,7 @@ public:
     [[nodiscard]] bool bluetooth_available() const noexcept;
     [[nodiscard]] bool wifi_on() const noexcept;
     [[nodiscard]] bool bluetooth_on() const noexcept;
+    [[nodiscard]] bool bluetooth_controller_powered() const noexcept;
     [[nodiscard]] bool wifi_control_enabled() const noexcept;
     [[nodiscard]] bool bluetooth_control_enabled() const noexcept;
     [[nodiscard]] bool nmcli_available() const noexcept;
@@ -152,7 +160,6 @@ private:
     bool network_manager_wifi_enabled_        = false;
     bool network_manager_wifi_refresh_failed_ = false;
     bool bluetoothctl_available_              = false;
-    bool bluetooth_controller_known_          = false;
     bool bluetooth_controller_available_      = false;
     bool bluetooth_controller_powered_        = false;
     bool bluetooth_service_checked_           = false;
@@ -162,10 +169,6 @@ private:
     bool wifi_override_                       = false;
     bool wifi_previous_power_                 = false;
     bool wifi_requested_power_                = false;
-    bool bluetooth_override_valid_            = false;
-    bool bluetooth_override_                  = false;
-    bool bluetooth_previous_power_            = false;
-    bool bluetooth_requested_power_           = false;
     std::size_t wifi_network_generation_      = 0;
     std::size_t bluetooth_device_generation_  = 0;
 };

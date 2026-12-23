@@ -30,15 +30,15 @@ SSH 远程登录、串口控制台以及设备信息。
   重连；查看只读 TCP/IP、DNS 和硬件信息；确认后忽略网络配置。
 - **Ethernet：** 在页面内选择 DHCP 或手动 IPv4 配置，两种模式都可以编辑 DNS，
   本地校验输入并应用选中的 NetworkManager 连接。
-- **Bluetooth：** 控制蓝牙开关，通过 BlueZ 发现设备，并连接或断开设备；当设备
-  没有提供友好名称时仍使用 MAC 地址标识。
+- **Bluetooth：** 搜索和配对蓝牙设备，断开连接时保留配对，或在确认后忽略设备。
+  每台设备都显示 MAC 地址。
 - **Cellular：** 控制 Nordic nRF9151 Serial LTE Modem 的 LTE，查看 SIM、注册、
   运营商、制式、信号和可选的模组流量统计。
 - **电池和充电：** 读取 BQ27220 电量计数据；在板级驱动支持时校准设计容量和满充
   容量；调整 BQ25890 输入电流和充电电流限制。
 - **General 和 Sharing：** 管理 SSH Remote Login 和串口控制台，并对串口控制台
   变更提供明确的立即重启或稍后重启处理。
-- **键盘和设备信息：** 配置键盘振动，支持实体键盘焦点导航，并在 About 页面显示
+- **键盘和设备信息：** 配置键盘振动，在 Keyboard → Chinese Pinyin 设置默认输入语言。安装 `lilygo-ui-pinyin` 后，在兼容应用的普通输入框里单按 Shift 即可切换中英文，也可按 Ctrl + 空格或点「中 / EN」。支持实体键盘焦点导航，并在 About 页面显示
   操作系统、设备、内存、内核和文件系统信息。
 
 可选硬件或服务不可用时，应用会显示不可用状态，而不会阻止其他设置页面打开。需要
@@ -204,13 +204,13 @@ cpack --config build/cm0-cross/CPackConfig.cmake -B dist
 Debian 软件包写入
 `dist/lilygo-ui-settings_<version>_arm64.deb`。软件包安装可执行文件、Launcher
 manifest 和图标、desktop 与 AppStream 元数据、BlueZ 和电源 helper、Wi-Fi/Ethernet/
-SSH/serial/power sudoers 规则以及 AppKit 字体许可证。稳定的软件包和可执行文件名称为
+Bluetooth/SSH/serial/power sudoers 规则以及 AppKit 字体许可证。稳定的软件包和可执行文件名称为
 `lilygo-ui-settings`，应用 ID 为 `cc.lilygo.ui.Settings`。
 
 主要文件安装到 `/usr/bin/lilygo-ui-settings`、
 `/usr/share/launcher/apps/cc.lilygo.ui.Settings.json`、
 `/usr/share/icons/hicolor/128x128/apps/cc.lilygo.ui.Settings.png` 和
-`/usr/libexec/lilygo-ui-settings-{bluetooth,power}`；sudoers 规则安装到
+`/usr/libexec/lilygo-ui-settings-{bluetooth,bluetooth-pair,power}`。sudoers 规则安装到
 `/etc/sudoers.d/`。
 
 软件包依赖 `lilygo-ui-appkit-dev >= 0.1.0`，以及目标系统提供的 DRM、FreeType、BlueZ、
@@ -272,7 +272,13 @@ cpack --config build/cm0-cross/CPackConfig.cmake -B dist
 
 - Wi-Fi 和 Ethernet 使用 NetworkManager 与 `/sys/class/net` 获取状态。写操作使用软件包
   提供的固定 `sudo -n` 规则，密码不会保存，也不会出现在进程参数中。
-- Bluetooth 使用 rfkill、`bluetoothctl` 和软件包提供的 BlueZ D-Bus helper 获取蓝牙状态。
+- 蓝牙被软件禁用时，打开开关会执行 `/usr/sbin/rfkill unblock bluetooth`。需要权限时，设备管理员可通过软件包中限定此命令的 `sudo -n` 规则解锁。Settings 等待 BlueZ 报告 `Powered: yes` 后才开始搜索设备。
+- 点击新设备时，Settings 为所选设备注册临时 BlueZ 配对代理，支持无需输入 PIN 的配对。确认配对成功后才设为信任并连接。短暂丢失连接时会重新搜索并重试一次，已配对的设备会保留在 MY DEVICES。
+- 点按 **MY DEVICES** 中设备右侧的 **ⓘ**，或直接点按已连接的设备名，即可打开管理面板。
+  **Disconnect** 断开当前连接并保留配对。点 **Connect** 或未连接的设备名即可重连。
+  选择 **Forget This Device** 后，点 **Forget Device** 确认移除配对。设备若仍可被发现，
+  可能重新出现在 **OTHER DEVICES**，下次使用时需要重新配对。
+- 在 MY DEVICES 中点按已配对但未连接的 BLE HID 键盘，该行显示 Reconnecting...。Settings 会短暂搜索所选键盘，并等待 BlueZ 确认连接和服务解析完成。若首次请求一直挂起且设备仍离线，会取消该请求并重试一次。整个过程保留配对，不开关蓝牙。若退出 Settings 后仍反复断开，可检查天线和键盘固件的超时日志。
 - Cellular 通过 115200 8N1 串口直接访问 nRF9151 SLM，不使用 NetworkManager、ModemManager
   或 sudo。
 - `/sys/class/power_supply` 提供 BQ27220 和 BQ25890 数据。容量校准需要板级驱动支持，

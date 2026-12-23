@@ -30,7 +30,14 @@ std::optional<int> read_strength(const std::string &path)
 KeyboardEnvironment KeyboardEnvironment::from_process_environment()
 {
     const char *root = std::getenv("LILYGO_UI_HAPTICS_DRIVER_DIR");
-    return {root && root[0] ? root : ""};
+    const char *xdg = std::getenv("XDG_CONFIG_HOME");
+    const char *home = std::getenv("HOME");
+    const char *dict = std::getenv("LILYGO_UI_PINYIN_DICTIONARY");
+    std::filesystem::path dir;
+    if (xdg && xdg[0] == '/') dir = xdg;
+    else if (home && home[0] == '/') dir = std::filesystem::path(home) / ".config";
+    return {root ? root : "", dir.empty() ? "" : (dir / "lilygo-ui/input-method").string(),
+            dict && *dict ? dict : "/usr/share/lilygo-ui/input-methods/pinyin-v1.tsv"};
 }
 
 KeyboardModel::KeyboardModel(KeyboardEnvironment environment) : environment_(std::move(environment))
@@ -39,6 +46,7 @@ KeyboardModel::KeyboardModel(KeyboardEnvironment environment) : environment_(std
 
 void KeyboardModel::refresh()
 {
+    refresh_input_method();
     strength_path_.clear();
     availability_ = KeyboardAvailability::unavailable;
     std::error_code error;
@@ -64,6 +72,39 @@ void KeyboardModel::refresh()
         availability_ = access(path.c_str(), W_OK) == 0 ? KeyboardAvailability::ready : KeyboardAvailability::read_only;
         return;
     }
+}
+
+void KeyboardModel::refresh_input_method()
+{
+    std::ifstream dictionary(environment_.pinyin_dictionary);
+    std::string header;
+    pinyin_available_ = std::getline(dictionary, header) && header == "LILYGO_PINYIN_1" && dictionary.peek() != EOF;
+    std::ifstream setting(environment_.input_method_file);
+    std::string method;
+    pinyin_selected_ = std::getline(setting, method) && method == "pinyin";
+}
+
+bool KeyboardModel::set_pinyin(bool selected)
+{
+    refresh_input_method();
+    const auto &path = environment_.input_method_file;
+    if (path.empty() || (selected && !pinyin_available_)) return false;
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), error);
+    if (error) return false;
+    std::string temp = path + ".XXXXXX";
+    const int fd = mkstemp(temp.data());
+    if (fd < 0) return false;
+    const std::string value = selected ? "pinyin\n" : "direct\n";
+    ssize_t written;
+    do { written = write(fd, value.data(), value.size()); } while (written < 0 && errno == EINTR);
+    const bool closed = close(fd) == 0;
+    if (!closed || written != static_cast<ssize_t>(value.size()) || rename(temp.c_str(), path.c_str()) != 0) {
+        unlink(temp.c_str());
+        return false;
+    }
+    pinyin_selected_ = selected;
+    return true;
 }
 
 bool KeyboardModel::set_strength(int percent)

@@ -14,9 +14,10 @@ namespace {
 
 constexpr auto ethernet_command_timeout = std::chrono::seconds(15);
 
-bool foreground_command_busy(const SettingsCommandRunner *commands)
+bool foreground_command_busy(const SettingsCommandRunner *commands, bool refresh_profile_pending)
 {
-    return commands && commands->busy() && !settings_command_is_background(commands->active_command());
+    if (!commands || !commands->busy() || settings_command_is_background(commands->active_command())) return false;
+    return !(refresh_profile_pending && commands->active_command() == SettingsCommand::ethernet_profile_lookup);
 }
 
 std::string trim_copy(std::string_view value)
@@ -146,8 +147,8 @@ EthernetViewModel::EthernetViewModel(SettingsModel &model, SettingsCommandRunner
 void EthernetViewModel::publish()
 {
     const bool busy = configuration_busy();
-    presentation_.configurable = commands_ != nullptr && !foreground_command_busy(commands_) && model_.nmcli_available() &&
-                                 !model_.ethernet_interfaces().empty();
+    presentation_.configurable = commands_ != nullptr && !foreground_command_busy(commands_, refresh_profile_pending_) &&
+                                 model_.nmcli_available() && !model_.ethernet_interfaces().empty();
     presentation_.configuration_busy = busy;
     presentation_.configuration_status = configuration_status_;
     presentation_.ipv4_dhcp = current_ipv4_dhcp_;
@@ -208,7 +209,8 @@ bool EthernetViewModel::sync()
 
 bool EthernetViewModel::apply_dhcp_configuration(std::string_view dns)
 {
-    if (!commands_ || foreground_command_busy(commands_) || model_.ethernet_interfaces().empty() || !model_.nmcli_available()) {
+    if (!commands_ || foreground_command_busy(commands_, refresh_profile_pending_) ||
+        model_.ethernet_interfaces().empty() || !model_.nmcli_available()) {
         configuration_status_ = "Ethernet configuration unavailable";
         publish();
         return false;
@@ -219,6 +221,10 @@ bool EthernetViewModel::apply_dhcp_configuration(std::string_view dns)
         publish();
         return false;
     }
+    if (commands_ && commands_->busy() && refresh_profile_pending_ &&
+        commands_->active_command() == SettingsCommand::ethernet_profile_lookup)
+        commands_->stop();
+    refresh_profile_pending_ = false;
     pending_ipv4_.clear();
     pending_subnet_.clear();
     pending_gateway_.clear();
@@ -249,7 +255,8 @@ void EthernetViewModel::begin_configuration() noexcept
 bool EthernetViewModel::apply_configuration(std::string_view ipv4, std::string_view subnet,
                                              std::string_view gateway, std::string_view dns)
 {
-    if (!commands_ || foreground_command_busy(commands_) || model_.ethernet_interfaces().empty() || !model_.nmcli_available()) {
+    if (!commands_ || foreground_command_busy(commands_, refresh_profile_pending_) ||
+        model_.ethernet_interfaces().empty() || !model_.nmcli_available()) {
         configuration_status_ = !commands_ ? "Ethernet command runner unavailable"
                                             : commands_->busy() ? "Another Operation Is In Progress"
                                             : model_.ethernet_interfaces().empty() ? "No Ethernet Adapter"
@@ -270,6 +277,10 @@ bool EthernetViewModel::apply_configuration(std::string_view ipv4, std::string_v
         return false;
     }
 
+    if (commands_ && commands_->busy() && refresh_profile_pending_ &&
+        commands_->active_command() == SettingsCommand::ethernet_profile_lookup)
+        commands_->stop();
+    refresh_profile_pending_ = false;
     pending_ipv4_ = ip_value;
     pending_subnet_ = mask_value.front() == '/' ? dotted_mask(*prefix) : mask_value;
     pending_gateway_ = gateway_value;
@@ -293,12 +304,17 @@ bool EthernetViewModel::apply_configuration(std::string_view ipv4, std::string_v
 void EthernetViewModel::cancel_configuration() noexcept
 {
     if (commands_ && commands_->busy() && is_ethernet_command(commands_->active_command())) commands_->stop();
+    if (commands_ && commands_->busy() && refresh_profile_pending_ &&
+        commands_->active_command() == SettingsCommand::ethernet_profile_lookup)
+        commands_->stop();
+    refresh_profile_pending_ = false;
     pending_ipv4_.clear();
     pending_subnet_.clear();
     pending_gateway_.clear();
     pending_dns_.clear();
     pending_ipv4_dhcp_ = false;
     connection_profile_.clear();
+    refresh_profile_pending_ = false;
     awaiting_profile_ = false;
     profile_list_attempted_ = false;
     configuration_mode_ = false;
@@ -316,10 +332,15 @@ void EthernetViewModel::command_finished(const SettingsCommandResult &result)
             publish();
             return;
         }
+        // This is a periodic background refresh. Do not leave its progress text
+        // visible after the device query has completed.
+        configuration_status_.clear();
         current_ipv4_.clear();
         current_subnet_.clear();
         current_gateway_.clear();
         current_dns_.clear();
+        connection_profile_.clear();
+        refresh_profile_pending_ = false;
         std::string profile;
         std::string address;
         std::string gateway;
@@ -371,6 +392,7 @@ void EthernetViewModel::command_finished(const SettingsCommandResult &result)
     if (result.command == SettingsCommand::ethernet_profile_lookup) {
         awaiting_profile_ = false;
         if (!result.success) {
+            refresh_profile_pending_ = false;
             configuration_status_ = "Cannot Find Ethernet Profile";
             publish();
             return;
@@ -387,8 +409,12 @@ void EthernetViewModel::command_finished(const SettingsCommandResult &result)
                     const auto key = line.substr(0, separator);
                     const auto value = trim_copy(std::string_view(line).substr(separator + 1U));
                     if (key == "ipv4.method") current_ipv4_dhcp_ = value != "manual";
-                    else if (key == "ipv4.gateway") current_gateway_ = value == "--" ? "" : value;
-                    else if (key == "ipv4.dns") current_dns_ = value == "--" ? "" : value;
+                    // For DHCP, connection profiles normally report `--` for
+                    // gateway/DNS even though the active device query above
+                    // already returned the leases. Keep the runtime values
+                    // unless the profile has a concrete value.
+                    else if (key == "ipv4.gateway" && !value.empty() && value != "--") current_gateway_ = value;
+                    else if (key == "ipv4.dns" && !value.empty() && value != "--") current_dns_ = value;
                     else if (key == "ipv4.addresses" && !value.empty() && value != "--") {
                         const auto slash = value.find('/');
                         current_ipv4_ = trim_copy(std::string_view(value).substr(0, slash));
@@ -401,6 +427,7 @@ void EthernetViewModel::command_finished(const SettingsCommandResult &result)
                 if (end == std::string::npos) break;
                 cursor = end + 1U;
             }
+            configuration_status_.clear();
             publish();
             return;
         }
@@ -478,7 +505,10 @@ void EthernetViewModel::command_finished(const SettingsCommandResult &result)
 
 bool EthernetViewModel::configuration_busy() const noexcept
 {
-    return commands_ && commands_->busy() && is_ethernet_command(commands_->active_command());
+    if (!commands_ || !commands_->busy()) return false;
+    const auto command = commands_->active_command();
+    if (command == SettingsCommand::ethernet_modify || command == SettingsCommand::ethernet_up) return true;
+    return command == SettingsCommand::ethernet_profile_lookup && !refresh_profile_pending_;
 }
 
 const EthernetPresentation &EthernetViewModel::presentation() const noexcept
@@ -493,9 +523,11 @@ lv_subject_t *EthernetViewModel::revision_subject() noexcept
 
 bool EthernetViewModel::start(SettingsCommand command, std::vector<std::string> arguments, const char *progress)
 {
-    if (command != SettingsCommand::ethernet_refresh && commands_ && commands_->busy() &&
-        settings_command_is_background(commands_->active_command()))
-        commands_->stop();
+    const bool background_command_busy =
+        commands_ && commands_->busy() &&
+        (settings_command_is_background(commands_->active_command()) ||
+         (refresh_profile_pending_ && commands_->active_command() == SettingsCommand::ethernet_profile_lookup));
+    if (command != SettingsCommand::ethernet_refresh && background_command_busy) commands_->stop();
     if (!commands_ || commands_->busy()) {
         configuration_status_ = "Another Operation Is In Progress";
         publish();
@@ -513,7 +545,9 @@ bool EthernetViewModel::start(SettingsCommand command, std::vector<std::string> 
         publish();
         return false;
     }
-    configuration_status_ = progress;
+    const bool silent_refresh = command == SettingsCommand::ethernet_refresh ||
+                                (command == SettingsCommand::ethernet_profile_lookup && refresh_profile_pending_);
+    configuration_status_ = silent_refresh ? std::string{} : progress;
     publish();
     return true;
 }

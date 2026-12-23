@@ -2,6 +2,8 @@
 
 #include <cm0/typography.h>
 
+#include <cstring>
+
 namespace lilygo::settings::components {
 
 lv_obj_t *find(lv_obj_t *root, const char *name) noexcept
@@ -11,7 +13,11 @@ lv_obj_t *find(lv_obj_t *root, const char *name) noexcept
 
 void set_text(lv_obj_t *label, const char *text) noexcept
 {
-    if (label) lv_label_set_text(label, text && text[0] ? text : "--");
+    if (!label) return;
+    const char *next = text && text[0] ? text : "--";
+    const char *current = lv_label_get_text(label);
+    if (current && std::strcmp(current, next) == 0) return;
+    lv_label_set_text(label, next);
 }
 
 void set_switch(lv_obj_t *control, bool checked, bool enabled) noexcept

@@ -107,6 +107,26 @@ void test_keyboard_feedback_is_safe_when_driver_is_missing()
     assert(!model.set_strength(25));
 }
 
+void test_pinyin_preference()
+{
+    SettingsFixture fixture;
+    fixture.export_environment();
+    KeyboardModel model;
+    model.refresh();
+    assert(model.pinyin_available() && !model.pinyin_selected());
+    assert(model.set_pinyin(true));
+    assert(read_file(fixture.path("config/lilygo-ui/input-method")) == "pinyin\n");
+    KeyboardModel reopened;
+    reopened.refresh();
+    assert(reopened.pinyin_selected() && reopened.set_pinyin(false));
+    model.refresh();
+    assert(!model.pinyin_selected());
+    fixture.write("pinyin-v1.tsv", "unsupported dictionary");
+    model.refresh();
+    assert(!model.pinyin_available() && !model.set_pinyin(true));
+    assert(read_file(fixture.path("config/lilygo-ui/input-method")) == "direct\n");
+}
+
 void test_parses_command_results_into_model_state()
 {
     SettingsFixture fixture;
@@ -165,6 +185,39 @@ void test_parses_command_results_into_model_state()
     assert(paired_model.bluetooth_devices()[0].paired);
     assert(!paired_model.bluetooth_devices()[1].paired);
 
+    assert(paired_model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:02 Speaker\tPaired: no\n"));
+    assert(paired_model.bluetooth_devices().size() == 2);
+    const auto paired_keyboard = std::find_if(
+        paired_model.bluetooth_devices().begin(), paired_model.bluetooth_devices().end(),
+        [](const auto &device) { return device.address == "AA:BB:CC:DD:EE:01"; });
+    assert(paired_keyboard != paired_model.bluetooth_devices().end());
+    assert(paired_keyboard->paired);
+
+    // The D-Bus helper emits both properties on the device line. A later
+    // snapshot must be able to clear Connected while retaining the bond.
+    assert(paired_model.update_bluetooth_devices(
+        "Device AA:BB:CC:DD:EE:01 TCamS3-Keyboard\tPaired: yes\tConnected: yes\n"));
+    assert(paired_model.bluetooth_devices()[0].connected);
+    assert(paired_model.bluetooth_devices()[0].name == "TCamS3-Keyboard");
+    assert(!paired_model.update_bluetooth_device_info("AA:BB:CC:DD:EE:01",
+        "Device AA:BB:CC:DD:EE:01\n\tPaired: yes\n", true));
+    assert(paired_model.update_bluetooth_devices(
+        "Device AA:BB:CC:DD:EE:01 TCamS3-Keyboard\tPaired: yes\tConnected: no\n"));
+    assert(!paired_model.bluetooth_devices()[0].connected);
+    assert(paired_model.bluetooth_devices()[0].paired);
+
+    const auto before_removal = paired_model.bluetooth_device_generation();
+    const auto keyboard = "AA:BB:CC:DD:EE:01";
+    assert(!paired_model.confirm_bluetooth_removal(keyboard, "No default controller available\n"));
+    assert(!paired_model.confirm_bluetooth_removal(keyboard, "Device aa:bb:cc:dd:ee:01 Keyboard\n"));
+    assert(paired_model.bluetooth_device_generation() == before_removal);
+    assert(paired_model.bluetooth_device(keyboard)->paired);
+    assert(paired_model.confirm_bluetooth_removal(keyboard, ""));
+    assert(paired_model.bluetooth_device_generation() == before_removal + 1);
+    assert(!paired_model.bluetooth_device(keyboard));
+    assert(paired_model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:01 Keyboard\n"));
+    assert(!paired_model.bluetooth_device(keyboard)->paired && !paired_model.bluetooth_device(keyboard)->connected);
+
     assert(model.update_bluetooth_devices("Device AA:BB:CC:DD:EE:09\n"));
     assert(model.bluetooth_devices().size() == 1);
     assert(model.bluetooth_devices()[0].name.empty());
@@ -214,10 +267,30 @@ void test_parses_bluetooth_info_variants()
 
     assert(settings_bluetooth_parse_info("Device AA:BB:CC:DD:EE:01 (public)\r\n"
                                          "\tName: Desk Headset\r\n"
-                                         "\tAlias: Desk Headset\r\n",
+                                         "\tAlias: Desk Headset\r\n"
+                                         "\tPaired: yes\r\n"
+                                         "\tConnected: yes\r\n",
                                          &device) == 0);
     assert(std::string(device.address) == "AA:BB:CC:DD:EE:01");
     assert(std::string(device.name) == "Desk Headset");
+    assert(device.paired_known && device.paired);
+    assert(device.connected_known && device.connected);
+
+    assert(settings_bluetooth_parse_info("[CHG] Device AA:BB:CC:DD:EE:11 Alias: Other\n"
+                                         "Device AA:BB:CC:DD:EE:01 (public)\n\tName: TCamS3-Keyboard\n"
+                                         "\tPaired: yes\n\tConnected: no\n"
+                                         "[CHG] Device AA:BB:CC:DD:EE:12 RSSI: -48\n", &device) == 0);
+    assert(std::string(device.address) == "AA:BB:CC:DD:EE:01");
+    assert(std::string(device.name) == "TCamS3-Keyboard");
+    assert(device.paired && device.connected_known && !device.connected);
+
+    // BlueZ can expose the address as Name while Alias contains the actual
+    // friendly name. The alias must win instead of leaking the MAC into the UI.
+    assert(settings_bluetooth_parse_info("Device AA:BB:CC:DD:EE:05\n"
+                                         "\tName: AA:BB:CC:DD:EE:05\n"
+                                         "\tAlias: Office Headset\n",
+                                         &device) == 0);
+    assert(std::string(device.name) == "Office Headset");
 
     // Some bluetoothctl versions expose only Alias, while others report the
     // name as an event line with a [CHG] prefix.
@@ -267,8 +340,7 @@ void test_power_change_rolls_back_without_rfkill()
     assert(model.update_network_manager_wifi_radio(" enabled \n"));
     assert(model.wifi_on());
 
-    model.begin_bluetooth_power_change(false);
-    model.complete_bluetooth_power_change(true);
+    assert(model.update_bluetooth_controller("Controller AA:BB:CC:DD:EE:FF\nPowered: no\n"));
     model.refresh_connectivity();
     assert(!model.bluetooth_on());
 }
@@ -387,7 +459,7 @@ void test_missing_platform_state_is_safe()
     SettingsEnvironment environment{
         "/not/a/network/root", "/not/a/rfkill/root", "/not/a/power/root",   "/not/an/os-release", "/not/a/model",
         "/not/a/serial",       "/not/a/meminfo",     "/not/a/storage/root", "/not/a/nmcli",       "/not/a/bluetoothctl",
-        "/not/a/sudo",         "/not/a/bluetooth-dbus",
+        "/not/a/bluetooth-pair", "/not/a/sudo",       "/not/a/bluetooth-dbus",
     };
     SettingsModel model(environment);
     model.refresh_all();
@@ -558,6 +630,7 @@ int main()
     test_sharing_service_state();
     test_saved_wifi_profiles_and_connection_details();
     test_keyboard_feedback_strength_persists();
+    test_pinyin_preference();
     test_keyboard_feedback_is_safe_when_driver_is_missing();
     test_refreshes_domain_state();
     test_parses_command_results_into_model_state();

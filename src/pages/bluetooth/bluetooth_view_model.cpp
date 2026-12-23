@@ -9,6 +9,8 @@ namespace lilygo::settings {
 namespace {
 
 constexpr auto background_command_timeout = std::chrono::seconds(4);
+constexpr auto power_command_timeout = std::chrono::seconds(2);
+constexpr unsigned max_power_attempts = 5;
 
 bool has_output(std::string_view output)
 {
@@ -28,6 +30,14 @@ bool is_scan_command(SettingsCommand command)
            command == SettingsCommand::bluetooth_info;
 }
 
+bool transient_link_error(std::string_view output)
+{
+    return output.find("ConnectionAttemptFailed") != std::string_view::npos ||
+           output.find("le-connection-abort-by-local") != std::string_view::npos ||
+           output.find("le-connection-timeout") != std::string_view::npos ||
+           output.find("not available") != std::string_view::npos;
+}
+
 }  // namespace
 
 BluetoothViewModel::BluetoothViewModel(SettingsModel &model, SettingsCommandRunner &commands) noexcept
@@ -37,12 +47,43 @@ BluetoothViewModel::BluetoothViewModel(SettingsModel &model, SettingsCommandRunn
 
 void BluetoothViewModel::publish()
 {
+    const std::string_view connecting =
+        device_action_ == DeviceAction::connect ? std::string_view(target_address_) : std::string_view{};
+    if (presentation_.connecting_address != connecting) {
+        presentation_.connecting_address = connecting;
+        ++list_generation_;
+    }
     update_list_generation();
-    const bool foreground_busy    = commands_.busy() && !settings_command_is_background(commands_.active_command());
-    presentation_.available       = model_.bluetooth_available();
-    presentation_.enabled         = model_.bluetooth_on();
+    const bool scan_busy = commands_.busy() && is_scan_command(commands_.active_command());
+    const bool foreground_busy = commands_.busy() && !settings_command_is_background(commands_.active_command()) &&
+                                 !scan_busy;
+    presentation_.available = model_.bluetooth_available();
+    presentation_.enabled = model_.bluetooth_on();
+    // A discovery command is interruptible: keep the switch usable so the
+    // user can turn Bluetooth off while the search pipeline is running.
     presentation_.control_enabled = model_.bluetooth_control_enabled() && !foreground_busy;
     presentation_.status          = status_override_.empty() ? derived_status() : status_override_;
+    // A new automatic scan can start in the very same poll as a failure.
+    const auto *failed = model_.bluetooth_device(last_error_address_);
+    if (device_action_ == DeviceAction::connect && failed && failed->connected) error_until_ = {};
+    const bool show_error =
+        presentation_.enabled && !foreground_busy && std::chrono::steady_clock::now() < error_until_;
+    if (show_error) presentation_.status = last_link_error_;
+
+    const auto *device = managed_device();
+    if (!presentation_.enabled || !device || (!device->paired && !device->connected)) {
+        managed_address_.clear();
+        presentation_.confirming_forget = false;
+        presentation_.device_status.clear();
+    } else {
+        if (!device->paired) presentation_.confirming_forget = false;
+        if (presentation_.confirming_forget)
+            presentation_.device_status = "Forget this device? You'll need to pair it again.";
+        else if (!target_address_.empty() || (show_error && failed == device))
+            presentation_.device_status = presentation_.status;
+        else
+            presentation_.device_status = device->connected ? "Connected" : "Not Connected";
+    }
     presentation_.list_generation = list_generation_;
     revision_.publish();
 }
@@ -79,12 +120,17 @@ void BluetoothViewModel::cancel_pending_scan() noexcept
 {
     scan_pending_    = false;
     continuous_scan_ = false;
-    pending_pair_address_.clear();
+    target_address_.clear();
+    managed_address_.clear();
+    presentation_.confirming_forget = false;
+    retry_step_ = SettingsCommand::none;
+    error_until_ = {};
     clear_pending_device_info();
 }
 
 void BluetoothViewModel::start_continuous_scan()
 {
+    error_until_ = {};
     continuous_scan_ = true;
     if (commands_.busy()) {
         scan_pending_    = true;
@@ -102,6 +148,7 @@ void BluetoothViewModel::stop_continuous_scan() noexcept
     clear_pending_device_info();
     if (commands_.busy() && is_scan_command(commands_.active_command()))
         commands_.stop();
+    if (!managed_address_.empty()) close_device();
 }
 
 void BluetoothViewModel::refresh()
@@ -141,7 +188,12 @@ void BluetoothViewModel::scan()
 
 void BluetoothViewModel::set_enabled(bool enabled)
 {
-    if (!enabled) scan_pending_ = false;
+    error_until_ = {};
+    if (!enabled) {
+        // Discovery is a foreground command, but it must not prevent the
+        // switch from cancelling the search before powering the adapter off.
+        stop_continuous_scan();
+    }
     if (commands_.busy() && !settings_command_is_background(commands_.active_command())) {
         status_override_ = "Another Operation Is In Progress";
         publish();
@@ -153,15 +205,15 @@ void BluetoothViewModel::set_enabled(bool enabled)
         return;
     }
 
-    if (model_.bluetooth_uses_service_backend()) {
-        model_.begin_bluetooth_power_change(enabled);
-        if (!start(SettingsCommand::bluetooth_power,
-                   {model_.environment().bluetoothctl, "power", enabled ? "on" : "off"},
-                   enabled ? "Turning On..." : "Turning Off...")) {
-            model_.complete_bluetooth_power_change(false);
-            model_.refresh_connectivity();
-            publish();
-        }
+    if (model_.bluetoothctl_available() && (enabled || model_.bluetooth_uses_service_backend())) {
+        requested_power_ = enabled;
+        power_attempts_ = 0;
+        const auto &radio = model_.bluetooth_radio();
+        if (enabled && radio.available && !radio.enabled)
+            (void)start(SettingsCommand::bluetooth_unblock, {model_.environment().rfkill, "unblock", "bluetooth"},
+                        "Unblocking Bluetooth...", power_command_timeout);
+        else
+            request_controller_power();
         return;
     }
 
@@ -172,30 +224,199 @@ void BluetoothViewModel::set_enabled(bool enabled)
     publish();
 }
 
+void BluetoothViewModel::request_controller_power()
+{
+    ++power_attempts_;
+    (void)start(SettingsCommand::bluetooth_power,
+                {model_.environment().bluetoothctl, "power", requested_power_ ? "on" : "off"},
+                requested_power_ ? "Turning On..." : "Turning Off...", power_command_timeout);
+}
+
 void BluetoothViewModel::connect(std::size_t index)
 {
-    if (index >= model_.bluetooth_devices().size() || !model_.bluetooth_on()) return;
+    if (index >= devices().size() || !managed_address_.empty()) return;
+    const auto &device = devices()[index];
+    if (device.connected)
+        open_device(index);
+    else
+        start_device_action(device, DeviceAction::connect);
+}
+
+void BluetoothViewModel::open_device(std::size_t index)
+{
+    if (index >= devices().size() || !model_.bluetooth_on() || !target_address_.empty()) return;
+    const auto &device = devices()[index];
+    if (!device.paired && !device.connected) return;
+    // Scans can reorder the list while the user is deciding or confirming.
+    managed_address_                = device.address;
+    presentation_.confirming_forget = false;
+    publish();
+}
+
+const BluetoothDevice *BluetoothViewModel::managed_device() const noexcept
+{
+    return model_.bluetooth_device(managed_address_);
+}
+
+void BluetoothViewModel::close_device()
+{
+    managed_address_.clear();
+    presentation_.confirming_forget = false;
+    publish();
+}
+
+void BluetoothViewModel::toggle_connection()
+{
+    const auto *device = managed_device();
+    if (!device || presentation_.confirming_forget) return;
+    if (device->connected)
+        start_device_action(*device, DeviceAction::disconnect);
+    else if (device->paired)
+        start_device_action(*device, DeviceAction::connect);
+}
+
+void BluetoothViewModel::request_forget()
+{
+    const auto *device = managed_device();
+    if (!device || !device->paired || !target_address_.empty()) return;
+    presentation_.confirming_forget = true;
+    publish();
+}
+
+void BluetoothViewModel::confirm_forget()
+{
+    const auto *device = managed_device();
+    if (!presentation_.confirming_forget || !device || !device->paired) return;
+    presentation_.confirming_forget = false;
+    start_device_action(*device, DeviceAction::forget);
+}
+
+void BluetoothViewModel::start_device_action(const BluetoothDevice &device, DeviceAction action)
+{
+    if (!model_.bluetooth_on() || !target_address_.empty()) return;
     if (!model_.bluetooth_uses_service_backend()) {
         status_override_ = "BlueZ Is Unavailable";
         publish();
         return;
     }
-    const auto &device = model_.bluetooth_devices()[index];
     if (commands_.busy() && is_scan_command(commands_.active_command())) {
         commands_.stop();
         clear_pending_device_info();
     }
-    scan_pending_ = continuous_scan_;
-    if (device.paired) {
-        (void)start(SettingsCommand::bluetooth_connect,
-                    {model_.environment().bluetoothctl, "--timeout", "15", "connect", device.address},
-                    "Connecting...");
-    } else {
-        pending_pair_address_ = device.address;
-        if (!start(SettingsCommand::bluetooth_pair,
-                   {model_.environment().bluetoothctl, "--timeout", "30", "pair", device.address}, "Pairing..."))
-            pending_pair_address_.clear();
+    scan_pending_   = continuous_scan_;
+    device_action_  = action;
+    target_address_ = device.address;
+    error_until_    = {};
+    if (action == DeviceAction::disconnect)
+        start_link_step(SettingsCommand::bluetooth_disconnect);
+    else if (action == DeviceAction::forget)
+        start_link_step(SettingsCommand::bluetooth_forget);
+    else {
+        reconnect_hid_ = device.paired && device.le_hid &&
+                         platform::settings_command_available(model_.environment().bluetooth_dbus_helper.c_str());
+        start_link_step(device.paired ? SettingsCommand::bluetooth_trust : SettingsCommand::bluetooth_pair);
     }
+}
+
+void BluetoothViewModel::start_link_step(SettingsCommand step)
+{
+    using namespace std::chrono_literals;
+    const auto &env = model_.environment();
+    const auto &address = target_address_;
+    bool started = false;
+    // bluetoothctl --timeout keeps even a completed one-shot command alive
+    // until that timer expires. Only discovery needs a fixed observation window.
+    switch (step) {
+        case SettingsCommand::bluetooth_pair:
+            if (platform::settings_command_available(env.bluetooth_pair_helper.c_str()))
+                started = start(step, {env.bluetooth_pair_helper, env.bluetoothctl, address}, "Pairing...", 40s);
+            else
+                started = start(step, {env.bluetoothctl, "pair", address}, "Pairing...", 40s);
+            break;
+        case SettingsCommand::bluetooth_verify_pair:
+        case SettingsCommand::bluetooth_verify_connection: {
+            const auto *status = step == SettingsCommand::bluetooth_verify_pair ? "Verifying Pairing..." :
+                                                                                  "Checking Connection...";
+            if (platform::settings_command_available(env.bluetooth_dbus_helper.c_str()))
+                started = start(step, {env.bluetooth_dbus_helper, "--info", address}, status, 6s);
+            else
+                started = start(step, {env.bluetoothctl, "info", address}, status, 6s);
+            break;
+        }
+        case SettingsCommand::bluetooth_trust:
+            started = start(step, {env.bluetoothctl, "trust", address}, "Securing Device...", 5s);
+            break;
+        case SettingsCommand::bluetooth_connect:
+            started = start(step, {env.bluetoothctl, "connect", address}, "Connecting...", 16s);
+            break;
+        case SettingsCommand::bluetooth_reconnect:
+            started = start(step, {env.bluetooth_dbus_helper, "--reconnect", address}, "Reconnecting...", 32s);
+            break;
+        case SettingsCommand::bluetooth_disconnect:
+            started = start(step, {env.bluetoothctl, "disconnect", address}, "Disconnecting...", 12s);
+            break;
+        case SettingsCommand::bluetooth_verify_disconnect:
+            started = start(step, {env.bluetoothctl, "info", address}, "Checking Connection...", 6s);
+            break;
+        case SettingsCommand::bluetooth_forget:
+            started = start(step, {env.bluetoothctl, "remove", address}, "Forgetting Device...", 12s);
+            break;
+        case SettingsCommand::bluetooth_verify_forget:
+            started = start(step, {env.bluetoothctl, "devices", "Paired"}, "Checking Pairing...", 6s);
+            break;
+        case SettingsCommand::bluetooth_rediscover:
+            started = start(step, {env.bluetoothctl, "--timeout", "4", "scan", "on"}, "Retrying...", 7s);
+            break;
+        default:
+            break;
+    }
+    if (!started) finish_link("Cannot Start Operation");
+}
+
+void BluetoothViewModel::finish_link(const char *status, bool success)
+{
+    retry_step_ = SettingsCommand::none;
+    status_override_ = status;
+    if (!success) {
+        last_error_address_ = target_address_;
+        last_link_error_ = status;
+        error_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    }
+    target_address_.clear();
+    reconnect_hid_ = false;
+    publish();
+}
+
+void BluetoothViewModel::retry_link(SettingsCommand step)
+{
+    // Do not remove a bond or repeat rejected authentication. A recently
+    // advertised LE peripheral can be rediscovered once after a lost link.
+    if (retry_step_ != SettingsCommand::none) {
+        finish_link("Link Lost");
+        return;
+    }
+    retry_step_ = step;
+    start_link_step(SettingsCommand::bluetooth_rediscover);
+}
+
+void BluetoothViewModel::verify_link(const SettingsCommandResult &result)
+{
+    const bool pairing = result.command == SettingsCommand::bluetooth_verify_pair;
+    if (!result.success || !model_.update_bluetooth_device_info(target_address_, result.output, true)) {
+        finish_link(pairing ? "Pairing Failed" : "Connection Failed");
+        return;
+    }
+    const auto *device = model_.bluetooth_device(target_address_);
+    if (!device || !device->paired)
+        finish_link("Pairing Failed");
+    else if (pairing)
+        start_link_step(SettingsCommand::bluetooth_trust);
+    else if (device->connected)
+        finish_link("Connected", true);
+    else if (result.command == SettingsCommand::bluetooth_reconnect)
+        finish_link("Link Lost");
+    else
+        retry_link(SettingsCommand::bluetooth_connect);
 }
 
 void BluetoothViewModel::command_finished(const SettingsCommandResult &result)
@@ -224,16 +445,19 @@ void BluetoothViewModel::command_finished(const SettingsCommandResult &result)
                             {model_.environment().bluetoothctl, "devices"}, "Loading Devices...");
                 break;
             }
+            listing_has_link_state_ = result.command == SettingsCommand::bluetooth_dbus_devices;
             if (!result.success)
                 status_override_ = "Bluetooth Search Failed";
-            else if (!has_output(result.output) && result.command == SettingsCommand::bluetooth_dbus_devices)
-                model_.clear_bluetooth_devices();
-            else if (has_output(result.output) && !model_.update_bluetooth_devices(result.output)) {
+            else if (!has_output(result.output)) {
+                model_.clear_bluetooth_discovered_devices();
+                status_override_.clear();
+            } else if (!model_.update_bluetooth_devices(result.output))
                 status_override_ = "Bluetooth Search Failed";
-            } else if (result.command == SettingsCommand::bluetooth_devices) {
-                if (continuous_scan_ && start_paired_device_listing()) return;
-                if (!has_output(result.output)) model_.clear_bluetooth_devices();
-            }
+
+            // A discovery listing is not a bonded-device database. Refresh the
+            // paired list during the page's continuous scan so devices that are
+            // not advertising remain under MY DEVICES.
+            if (result.success && continuous_scan_ && start_paired_device_listing()) return;
             if (result.command == SettingsCommand::bluetooth_devices && !result.success) {
                 request_next_scan();
                 publish();
@@ -253,7 +477,7 @@ void BluetoothViewModel::command_finished(const SettingsCommandResult &result)
         case SettingsCommand::bluetooth_info:
             if (pending_info_index_ < pending_info_addresses_.size()) {
                 const auto address = pending_info_addresses_[pending_info_index_];
-                (void)model_.update_bluetooth_device_name(address, result.output);
+                if (result.success) (void)model_.update_bluetooth_device_info(address, result.output);
                 ++pending_info_index_;
             }
             if (start_next_device_info()) return;
@@ -266,13 +490,13 @@ void BluetoothViewModel::command_finished(const SettingsCommandResult &result)
             const bool scan_after_sync = scan_pending_ || continuous_scan_;
             scan_pending_              = scan_after_sync;
             status_override_.clear();
-            if (result.success) {
+            if (result.output.find("No default controller available") != std::string::npos) {
+                model_.mark_bluetooth_controller_unavailable();
+            } else if (result.success) {
                 if (!model_.update_bluetooth_controller(result.output)) {
                     model_.mark_bluetooth_service_refresh_failed();
                     status_override_ = "Bluetooth Refresh Failed";
                 }
-            } else if (result.output.find("No default controller available") != std::string::npos) {
-                model_.mark_bluetooth_controller_unavailable();
             } else if (reports_unavailable_service(result.output)) {
                 model_.mark_bluetooth_service_unavailable();
             } else {
@@ -283,27 +507,120 @@ void BluetoothViewModel::command_finished(const SettingsCommandResult &result)
             publish();
             break;
         }
-        case SettingsCommand::bluetooth_connect:
-            status_override_ = result.success ? "Connected" : "Connection Failed";
-            publish();
-            break;
         case SettingsCommand::bluetooth_pair:
-            if (result.success && !pending_pair_address_.empty()) {
-                (void)model_.mark_bluetooth_device_paired(pending_pair_address_);
-                status_override_ = "Paired";
-            } else {
-                status_override_ = "Pairing Failed";
-            }
-            pending_pair_address_.clear();
-            publish();
+            if (result.success)
+                start_link_step(SettingsCommand::bluetooth_verify_pair);
+            else if (transient_link_error(result.output))
+                retry_link(SettingsCommand::bluetooth_pair);
+            else if (result.output.find("Timeout") != std::string::npos || result.output == "Command timed out")
+                finish_link("Pairing Timed Out");
+            else
+                finish_link("Pairing Failed");
             break;
-        case SettingsCommand::bluetooth_power:
-            model_.complete_bluetooth_power_change(result.success);
+        case SettingsCommand::bluetooth_verify_pair:
+        case SettingsCommand::bluetooth_verify_connection:
+        case SettingsCommand::bluetooth_reconnect:
+            verify_link(result);
+            break;
+        case SettingsCommand::bluetooth_trust:
+            if (result.success)
+                start_link_step(reconnect_hid_ ? SettingsCommand::bluetooth_reconnect :
+                                                SettingsCommand::bluetooth_connect);
+            else
+                finish_link("Trust Failed");
+            break;
+        case SettingsCommand::bluetooth_connect:
+            if (result.success || result.output.find("AlreadyConnected") != std::string::npos ||
+                result.output.find("InProgress") != std::string::npos)
+                start_link_step(SettingsCommand::bluetooth_verify_connection);
+            else if (transient_link_error(result.output) || result.output == "Command timed out")
+                retry_link(SettingsCommand::bluetooth_connect);
+            else
+                finish_link("Connection Failed");
+            break;
+        case SettingsCommand::bluetooth_disconnect:
+            if (result.success || result.output.find("org.bluez.Error.NotConnected") != std::string::npos)
+                start_link_step(SettingsCommand::bluetooth_verify_disconnect);
+            else
+                finish_link("Disconnect Failed");
+            break;
+        case SettingsCommand::bluetooth_verify_disconnect: {
+            const bool observed =
+                result.success && model_.update_bluetooth_device_info(target_address_, result.output, true);
+            const auto *device = model_.bluetooth_device(target_address_);
+            if (observed && device && !device->connected)
+                finish_link("Disconnected", true);
+            else
+                finish_link("Disconnect Failed");
+            break;
+        }
+        case SettingsCommand::bluetooth_forget:
+            if (result.success)
+                start_link_step(SettingsCommand::bluetooth_verify_forget);
+            else
+                finish_link("Cannot Forget Device");
+            break;
+        case SettingsCommand::bluetooth_verify_forget:
+            if (result.success && model_.confirm_bluetooth_removal(target_address_, result.output))
+                finish_link("Device Forgotten", true);
+            else
+                finish_link("Cannot Verify Removal");
+            break;
+        case SettingsCommand::bluetooth_rediscover:
+            if (result.success && retry_step_ != SettingsCommand::none)
+                start_link_step(retry_step_);
+            else
+                finish_link("Link Lost");
+            break;
+        case SettingsCommand::bluetooth_unblock:
+        case SettingsCommand::bluetooth_unblock_admin: {
+            const auto &env = model_.environment();
             model_.refresh_connectivity();
-            status_override_ = result.success ? "Bluetooth Updated" : "Cannot Change Bluetooth";
-            publish();
-            if (result.success && model_.bluetooth_on()) scan();
+            const auto &radio = model_.bluetooth_radio();
+            if (radio.hardware_blocked) {
+                status_override_ = "Bluetooth Is Hardware Blocked";
+                publish();
+            } else if (result.success && (!radio.available || radio.enabled)) {
+                request_controller_power();
+            } else if (!platform::settings_command_available(env.rfkill.c_str())) {
+                status_override_ = "rfkill Is Missing";
+                publish();
+            } else if (result.command == SettingsCommand::bluetooth_unblock && !env.sudo.empty()) {
+                (void)start(SettingsCommand::bluetooth_unblock_admin,
+                            {env.sudo, "-n", "--", env.rfkill, "unblock", "bluetooth"},
+                            "Unblocking Bluetooth...", power_command_timeout);
+            } else {
+                status_override_ = "Cannot Unblock Bluetooth";
+                publish();
+            }
             break;
+        }
+        case SettingsCommand::bluetooth_power:
+            (void)start(SettingsCommand::bluetooth_verify_power, {model_.environment().bluetoothctl, "show"},
+                        "Checking Bluetooth Power...", power_command_timeout);
+            break;
+        case SettingsCommand::bluetooth_verify_power: {
+            const bool observed = result.success && model_.update_bluetooth_controller(result.output);
+            if (!observed && result.output.find("No default controller available") != std::string::npos)
+                model_.mark_bluetooth_controller_unavailable();
+            model_.refresh_connectivity();
+            if (observed && model_.bluetooth_controller_powered() == requested_power_ &&
+                model_.bluetooth_on() == requested_power_) {
+                status_override_ = "Bluetooth Updated";
+                publish();
+                if (requested_power_) scan();
+            } else if (model_.bluetooth_radio().hardware_blocked) {
+                status_override_ = "Bluetooth Is Hardware Blocked";
+                publish();
+            } else if (power_attempts_ < max_power_attempts) {
+                // The adapter can register after rfkill returns. The UI polls each command asynchronously.
+                request_controller_power();
+            } else {
+                status_override_ = observed ? "Cannot Change Bluetooth Power" : "BlueZ Controller Unavailable";
+                publish();
+            }
+            break;
+        }
         default:
             break;
     }
@@ -351,7 +668,7 @@ bool BluetoothViewModel::start_next_device_info()
     if (pending_info_index_ >= pending_info_addresses_.size()) return false;
     return start(SettingsCommand::bluetooth_info,
                  {model_.environment().bluetoothctl, "info", pending_info_addresses_[pending_info_index_]},
-                 "Loading Device Names...", background_command_timeout);
+                 "Checking Devices...", background_command_timeout);
 }
 
 void BluetoothViewModel::finish_device_listing()
@@ -359,7 +676,9 @@ void BluetoothViewModel::finish_device_listing()
     pending_info_addresses_.clear();
     pending_info_index_ = 0;
     for (const auto &device : model_.bluetooth_devices()) {
-        if (device.name.empty()) pending_info_addresses_.push_back(device.address);
+        // Plain bluetoothctl listings omit the link state even for named devices.
+        if (device.name.empty() || (continuous_scan_ && !listing_has_link_state_ && device.paired))
+            pending_info_addresses_.push_back(device.address);
     }
     if (!pending_info_addresses_.empty() && start_next_device_info()) return;
     if (model_.bluetooth_devices().empty())
@@ -380,7 +699,7 @@ bool BluetoothViewModel::start_paired_device_listing()
 {
     const auto &environment = model_.environment();
     return start(SettingsCommand::bluetooth_paired_devices,
-                 {environment.bluetoothctl, "paired-devices"}, "Loading My Devices...");
+                 {environment.bluetoothctl, "devices", "Paired"}, "Loading My Devices...");
 }
 
 bool BluetoothViewModel::start_device_listing()

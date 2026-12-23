@@ -555,7 +555,8 @@ bool WifiViewModel::start(SettingsCommand command, std::vector<std::string> argu
         publish();
         return false;
     }
-    if ((command == SettingsCommand::wifi_connect || command == SettingsCommand::wifi_forget) &&
+    if ((command == SettingsCommand::wifi_connect || command == SettingsCommand::wifi_forget ||
+         command == SettingsCommand::wifi_power) &&
         !model_.environment().sudo.empty())
         arguments.insert(arguments.begin(), {model_.environment().sudo, "-n", "--"});
     if (!commands_.start(command, arguments, standard_input)) {

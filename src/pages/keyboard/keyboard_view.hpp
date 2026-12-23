@@ -13,6 +13,7 @@ public:
 
 private:
     static void strength_changed(lv_event_t *event);
+    static void pinyin_changed(lv_event_t *event);
     static void presentation_changed(lv_observer_t *observer, lv_subject_t *subject);
     void render() noexcept;
 
@@ -21,6 +22,8 @@ private:
     lv_obj_t *slider_ = nullptr;
     lv_obj_t *value_  = nullptr;
     lv_obj_t *status_ = nullptr;
+    lv_obj_t *pinyin_ = nullptr;
+    lv_obj_t *input_status_ = nullptr;
 };
 
 }  // namespace lilygo::settings

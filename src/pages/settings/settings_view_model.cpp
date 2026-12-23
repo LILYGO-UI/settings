@@ -81,8 +81,20 @@ void SettingsViewModel::poll_command()
         case SettingsCommand::bluetooth_info:
         case SettingsCommand::bluetooth_sync:
         case SettingsCommand::bluetooth_pair:
+        case SettingsCommand::bluetooth_verify_pair:
+        case SettingsCommand::bluetooth_trust:
         case SettingsCommand::bluetooth_connect:
+        case SettingsCommand::bluetooth_reconnect:
+        case SettingsCommand::bluetooth_verify_connection:
+        case SettingsCommand::bluetooth_disconnect:
+        case SettingsCommand::bluetooth_verify_disconnect:
+        case SettingsCommand::bluetooth_forget:
+        case SettingsCommand::bluetooth_verify_forget:
+        case SettingsCommand::bluetooth_rediscover:
+        case SettingsCommand::bluetooth_unblock:
+        case SettingsCommand::bluetooth_unblock_admin:
         case SettingsCommand::bluetooth_power:
+        case SettingsCommand::bluetooth_verify_power:
             bluetooth_.command_finished(*result);
             break;
         case SettingsCommand::ethernet_refresh:
@@ -106,8 +118,6 @@ void SettingsViewModel::poll_command()
             wifi_sync_pending_ = true;
         else if (result->command == SettingsCommand::wifi_power)
             wifi_radio_sync_pending_ = true;
-        else if (result->command == SettingsCommand::bluetooth_power)
-            bluetooth_sync_pending_ = true;
     }
     publish_passive_pages();
     publish_command_state_if_changed();
